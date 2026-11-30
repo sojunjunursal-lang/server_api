@@ -702,7 +702,7 @@ async def _safe_close(obj):
         pass
 
 
-async def _launch_browser_locked(headless=False):
+async def _launch_browser_locked(headless=True):
     async with _BROWSER_LOCK:
         for attempt in range(3):
             try:
@@ -910,7 +910,7 @@ async def _run_checker(combos, dm, rotator, use_proxy, desired_workers=DEFAULT_W
     for _ in range(num_workers):
         combo_q.put_nowait(None)
 
-    browser = await _launch_browser_locked(headless=False)
+    browser = await _launch_browser_locked(headless=True)
     if use_proxy and rotator and not rotator._proxies:
         raw_p = load_proxies(PROXY_FILE)
         if raw_p:
