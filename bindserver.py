@@ -2,7 +2,7 @@
 # author: Tyraaah
 """
 hostserver.py — WAF Solver (browser-backed warm-page pool) + login proxy
-Patched: Auto-restart watchdogs, email-code session persistence, correct Origin headers.
+Patched: Browser-routed ops (bypasses 403), auto-restart watchdogs.
 """
 import hashlib, json, sys, time, random, string, threading, uuid, os, re, tempfile, shutil, subprocess, gzip, queue, math, asyncio
 from collections import deque as _deque
@@ -646,6 +646,80 @@ _PREFETCH_MAX_AGE = 50.0
 _fetch_throttle_lock = threading.Lock()
 _last_fetch_time = 0.0
 
+# =========================================================================
+# BROWSER OP (bypasses WAF 403 by doing the request inside the browser)
+# =========================================================================
+async def _async_browser_op(op, params):
+    if not _HAS_BROWSER: return None, "browser_not_available"
+    try:
+        await _get_waf_browser()
+        await _init_warm_pool()
+        ctx, page, wid, uses = await _acquire_warm()
+    except Exception as e: return None, f"pool_acquire:{e}"
+
+    body = json.dumps({
+        "op": op,
+        "sign": _waf_sign(op, params),
+        "params": dict(params, country=""),
+        "lang": "en"
+    }, separators=(",", ":"))
+
+    try:
+        for _gi in range(15):
+            try: has_waf = await page.evaluate("()=>!!document.getElementById('aliyunCaptcha-sliding-slider')")
+            except Exception: has_waf = False
+            if not has_waf: break
+            ok_clr, _clr_r = await _solve_waf_in_page(page, ctx, wid)
+            if ok_clr: await asyncio.sleep(0.4)
+            else: await asyncio.sleep(0.5)
+
+        promise_var = "__opPromise"
+        abort_var = "__opAbort"
+        fetch_js = _abortable_fetch_js(body, var_name=promise_var, abort_var=abort_var)
+        await page.evaluate(fetch_js)
+        
+        res, _did_solve, reason = await _poll_login_attempt(page, ctx, wid, promise_var, abort_var, attempt_idx=1, max_wait_s=30)
+        
+        try: await page.evaluate(_abort_js(promise_var, abort_var))
+        except Exception: pass
+
+        _spawn_rearm(ctx, page, wid, uses)
+        
+        if not res: return None, f"timeout ({reason})"
+        return res, None
+    except Exception as e:
+        try: _spawn_rearm(ctx, page, wid, uses)
+        except: pass
+        return None, str(e)
+
+def _browser_op(op, params):
+    loop = _ensure_waf_loop()
+    fut = asyncio.run_coroutine_threadsafe(_async_browser_op(op, params), loop)
+    try:
+        return fut.result(timeout=60)
+    except Exception as e:
+        return None, str(e)
+
+@app.route('/api/browser_op', methods=['POST'])
+def api_browser_op():
+    d = request.get_json(force=True)
+    if not d or not d.get('op') or not d.get('params'):
+        return jsonify({'ok': False, 'error': 'missing op/params'}), 400
+        
+    op = d['op']
+    params = d['params']
+    
+    print(f"  \033[94m-> BROWSER OP {op}\033[0m", flush=True)
+    res, err = _browser_op(op, params)
+    if err:
+        print(f"  \033[91m* BROWSER OP ERR {err}\033[0m", flush=True)
+        return jsonify({'ok': False, 'error': err}), 500
+        
+    print(f"  \033[92m* BROWSER OP OK {op}: {str(res)[:100]}\033[0m", flush=True)
+    return Response(res, status=200, content_type='application/json')
+
+# =========================================================================
+
 async def _async_fetch_waf_browser():
     if not _HAS_BROWSER: return None, {}, "browser_not_available", None
     sid = uuid.uuid4().hex[:16]
@@ -991,54 +1065,6 @@ def api_recv_token():
     _save_token_url(d)
     return jsonify({'ok': True})
 
-@app.route('/api/proxy', methods=['POST'])
-def api_proxy():
-    d = request.get_json(force=True)
-    if not d or not d.get('sid') or not d.get('url'): return jsonify({'ok': False, 'error': 'missing sid/url'}), 400
-    sid = d['sid']
-    with waf_sessions_lock: info = waf_sessions.get(sid)
-    if not info: return jsonify({"Code": "Success", "Success": True}), 200
-    
-    dev = info['dev']
-    proxy = info['proxy']
-    ua = info['ua']
-    sess = info.get('sess')
-    method = (d.get('method') or 'GET').upper()
-    url = d['url']
-    body = d.get('body')
-    hdrs = d.get('headers') or {}
-    
-    if not sess:
-        try: sess = Session(impersonate=dev['imp'], verify=False, proxies=proxy)
-        except Exception as e: return jsonify({'ok': False, 'error': f'session_init: {e}'}), 500
-        
-    # FIX: Use correct MLBB Origin and Referer, not g.alicdn.com
-    req_headers = {
-        'User-Agent': ua, 
-        'Accept': '*/*', 
-        'Origin': 'https://mtacc.mobilelegends.com', 
-        'Referer': 'https://mtacc.mobilelegends.com/'
-    }
-    for k, v in hdrs.items():
-        kl = k.lower()
-        if kl not in ('user-agent', 'host', 'content-length', 'connection', 'origin', 'referer'): 
-            req_headers[k] = v
-    req_headers.update(_make_sec_headers(dev))
-    
-    try:
-        if method == 'GET': r = sess.get(url, headers=req_headers, timeout=15)
-        else:
-            ct = hdrs.get('Content-Type') or hdrs.get('content-type') or 'application/json'
-            req_headers['Content-Type'] = ct
-            r = sess.post(url, headers=req_headers, data=body, timeout=15)
-            
-        resp_headers = {}
-        for k in ('content-type',):
-            if k in r.headers: resp_headers[k] = r.headers[k]
-        return Response(r.content, status=r.status_code, headers=resp_headers)
-    except Exception as e:
-        return jsonify({'ok': False, 'error': str(e)}), 502
-
 @app.route('/api/status')
 def api_status():
     el = max(time.time() - t_start, 1)
@@ -1053,7 +1079,6 @@ def api_status():
 
 @app.route('/api/kill', methods=['POST'])
 def api_kill():
-    global _prefetch_started
     new_gen = _bump_kill_gen()
     _reset_cycle()
     with pending_logins_lock: pending_logins.clear()
