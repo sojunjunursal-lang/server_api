@@ -27,10 +27,10 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-INFO_OK = False
-get_player_info = None
-DeviceManager = None
-lookup_player_data = None
+INFO_OK = True
+get_player_info = True
+DeviceManager = True
+lookup_player_data = True
 
 try:
     from info import get_player_info as _gpi, DeviceManager as _DM
@@ -702,7 +702,7 @@ async def _safe_close(obj):
         pass
 
 
-async def _launch_browser_locked(headless=True):
+async def _launch_browser_locked(headless=False):
     async with _BROWSER_LOCK:
         for attempt in range(3):
             try:
@@ -910,7 +910,7 @@ async def _run_checker(combos, dm, rotator, use_proxy, desired_workers=DEFAULT_W
     for _ in range(num_workers):
         combo_q.put_nowait(None)
 
-    browser = await _launch_browser_locked(headless=True)
+    browser = await _launch_browser_locked(headless=False)
     if use_proxy and rotator and not rotator._proxies:
         raw_p = load_proxies(PROXY_FILE)
         if raw_p:
