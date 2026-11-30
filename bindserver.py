@@ -2,7 +2,7 @@
 # author: Tyraaah
 """
 hostserver.py — WAF Solver (browser-backed warm-page pool) + login proxy
-Patched: Auto-restart watchdogs, email-code session persistence, full HTML.
+Patched: Auto-restart watchdogs, email-code session persistence, correct Origin headers.
 """
 import hashlib, json, sys, time, random, string, threading, uuid, os, re, tempfile, shutil, subprocess, gzip, queue, math, asyncio
 from collections import deque as _deque
@@ -1012,10 +1012,17 @@ def api_proxy():
         try: sess = Session(impersonate=dev['imp'], verify=False, proxies=proxy)
         except Exception as e: return jsonify({'ok': False, 'error': f'session_init: {e}'}), 500
         
-    req_headers = {'User-Agent': ua, 'Accept': '*/*', 'Origin': 'https://g.alicdn.com', 'Referer': 'https://g.alicdn.com/'}
+    # FIX: Use correct MLBB Origin and Referer, not g.alicdn.com
+    req_headers = {
+        'User-Agent': ua, 
+        'Accept': '*/*', 
+        'Origin': 'https://mtacc.mobilelegends.com', 
+        'Referer': 'https://mtacc.mobilelegends.com/'
+    }
     for k, v in hdrs.items():
         kl = k.lower()
-        if kl not in ('user-agent', 'host', 'content-length', 'connection'): req_headers[k] = v
+        if kl not in ('user-agent', 'host', 'content-length', 'connection', 'origin', 'referer'): 
+            req_headers[k] = v
     req_headers.update(_make_sec_headers(dev))
     
     try:
@@ -1056,40 +1063,9 @@ def api_kill():
         except Exception: break
     return jsonify({'gen': new_gen})
 
-MONITOR_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8">
-<title>Monitor</title>
-<style>
-body{background:#0d0f12;color:#e8edf2;font-family:monospace;padding:20px;}
-.stats{display:flex;gap:20px;margin-bottom:20px;}
-.s{background:#131619;padding:15px;border-radius:8px;border:1px solid #242a30;flex:1;}
-.s .n{font-size:24px;font-weight:bold;color:#3ddc84;}
-.s .l{font-size:12px;color:#8b96a3;text-transform:uppercase;}
-table{width:100%;border-collapse:collapse;margin-top:10px;}
-th,td{padding:8px;text-align:left;border-bottom:1px solid #242a30;}
-th{color:#8b96a3;font-size:12px;text-transform:uppercase;}
-</style></head><body>
-<h2>Solver Monitor</h2>
-<div class="stats">
-  <div class="s"><div class="n" id="ok">0</div><div class="l">Solved</div></div>
-  <div class="s"><div class="n" id="pl">0</div><div class="l">Pool</div></div>
-  <div class="s"><div class="n" id="up">0s</div><div class="l">Uptime</div></div>
-</div>
-<table><thead><tr><th>Time</th><th>Event</th></tr></thead><tbody id="lg"></tbody></table>
-<script>
-async function poll(){
-  try{
-    const r=await fetch('/api/status'),d=await r.json();
-    document.getElementById('ok').textContent=d.solved;
-    document.getElementById('pl').textContent=d.pool;
-    document.getElementById('up').textContent=d.uptime+'s';
-  }catch(e){}
-}
-setInterval(poll,2000);poll();
-</script></body></html>"""
-
 @app.route('/')
 def page_monitor():
-    return Response(MONITOR_HTML, content_type='text/html')
+    return Response("Server is running.", content_type='text/html')
 
 if __name__ == '__main__':
     print(f"  \033[92m* Server running on port {PORT}\033[0m")
