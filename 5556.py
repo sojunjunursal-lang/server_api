@@ -8,7 +8,7 @@ from collections import deque as _deque
 from urllib.parse import urlparse
 import requests
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
-from flask import Flask
+from flask import Flask, request, jsonify
 
 for _stream in (sys.stdout, sys.stderr):
     try: _stream.reconfigure(encoding='utf-8', errors='backslashreplace')
@@ -49,12 +49,68 @@ FILE_API     = f"https://api.telegram.org/file/bot{BOT_TOKEN}"
 LOG = logging.getLogger("checkerbot")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
 
-# ───────────────────────────── FLASK DUMMY SERVER (PORT 5556) ─────────────────────────────
+# ───────────────────────────── FLASK SERVER (PORT 5556) ─────────────────────────────
 app = Flask(__name__)
+LOGIN_TASKS = {}
+LOGIN_TASKS_LOCK = threading.Lock()
 
 @app.route('/')
 def home():
-    return "Bot is running on port 5556!", 200
+    return "Bot API and Engine are running on port 5556!", 200
+
+@app.route('/api/status')
+def api_status():
+    return jsonify({
+        'ok': True, 
+        'warm_size': WARM_SIZE, 
+        'concurrency': CONCURRENCY,
+        'proxies_loaded': len(PROXIES)
+    })
+
+@app.route('/api/login', methods=['POST'])
+def api_login():
+    d = request.get_json(force=True) or {}
+    if not d.get('account') or not d.get('password'):
+        return jsonify({'ok': False, 'error': 'missing_params'}), 400
+
+    account = d['account']
+    password = d['password']
+    req_proxies = d.get('proxies', None)
+
+    if not req_proxies and PROXIES:
+        req_proxies = PROXIES
+
+    task_id = uuid.uuid4().hex
+    with LOGIN_TASKS_LOCK:
+        LOGIN_TASKS[task_id] = {'status': 'pending', 'result': None}
+    
+    def _bg_api_login():
+        try:
+            txt, err = _browser_login(account, password, req_proxies)
+            if err:
+                res = {'ok': False, 'error': err}
+            else:
+                res = {'ok': True, 'status_code': 200, 'body': txt}
+            with LOGIN_TASKS_LOCK:
+                LOGIN_TASKS[task_id] = {'status': 'done', 'result': res}
+        except Exception as e:
+            with LOGIN_TASKS_LOCK:
+                LOGIN_TASKS[task_id] = {'status': 'done', 'result': {'ok': False, 'error': str(e)}}
+
+    threading.Thread(target=_bg_api_login, daemon=True).start()
+    return jsonify({'ok': True, 'status': 'pending', 'task_id': task_id})
+
+@app.route('/api/task/<task_id>', methods=['GET'])
+def api_task_status(task_id):
+    with LOGIN_TASKS_LOCK:
+        task = LOGIN_TASKS.get(task_id)
+        if not task:
+            return jsonify({'ok': False, 'error': 'task_not_found'}), 404
+        if task['status'] == 'done':
+            res = task['result']
+            del LOGIN_TASKS[task_id]
+            return jsonify(res)
+        return jsonify({'ok': True, 'status': 'pending'})
 
 def run_web_server():
     try:
@@ -419,7 +475,7 @@ async def _get_waf_browser():
             if not _waf_browser.is_connected(): _waf_browser = None
         except Exception: _waf_browser = None
     if _waf_browser is None:
-        # If running on Linux without a display, set headless=True
+        # If running on Linux without a display, change to headless=True
         _waf_browser = await launch_async(headless=False, humanize=True)
     return _waf_browser
 
