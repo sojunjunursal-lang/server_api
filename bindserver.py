@@ -389,8 +389,7 @@ async def _rearm(ctx, page, wid, uses, req_proxies=None):
         if uses + 1 >= WARM_REBUILD_USE or req_proxies:
             try: await ctx.close()
             except Exception: pass
-            if req_proxies:
-                return
+            if req_proxies: return
             browser = _warm_browser or await _get_waf_browser()
             _warm_queue.put_nowait(await _make_warm_page(browser, wid))
             return
@@ -412,8 +411,7 @@ async def _rearm(ctx, page, wid, uses, req_proxies=None):
     except Exception:
         try: await ctx.close()
         except Exception: pass
-        if req_proxies:
-            return
+        if req_proxies: return
         try:
             browser = _warm_browser or await _get_waf_browser()
             _warm_queue.put_nowait(await _make_warm_page(browser, wid))
@@ -919,6 +917,48 @@ def api_waf():
     if not html: return jsonify({'ok': False, 'error': 'fetch_failed', 'detail': err or 'unknown', 'cycle_count': cnt}), 502
     return jsonify({'ok': True, 'html': html, 'cookies': cookies, 'sid': sid, 'cycle_count': cnt})
 
+# --- NEW ASYNC TASK QUEUE ---
+LOGIN_TASKS = {}
+LOGIN_TASKS_LOCK = threading.Lock()
+
+def _bg_login_task(task_id, account, password, email_code, req_proxies):
+    try:
+        kill_snap = _current_kill_gen()
+        result = None
+        MAX_ATTEMPTS = 3
+        last_reason = 'unknown'
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            kind, payload, status_code, current_sid = _try_login_once(account, password, kill_snap, email_code, req_proxies)
+            if kind == 'json':
+                _record_alive()
+                result = {'ok': True, 'status_code': status_code, 'body': payload, 'attempts_used': attempt, 'sid': current_sid}
+                break
+            if kind == 'done':
+                _record_alive()
+                payload['attempts_used'] = attempt
+                payload['sid'] = current_sid
+                result = payload
+                break
+            last_reason = payload
+            if payload == 'killed_by_user':
+                result = {'ok': False, 'error': 'killed_by_user', 'retryable': True}
+                break
+            if attempt < MAX_ATTEMPTS:
+                _wait = 1.5 * attempt
+                _t0 = time.time()
+                while time.time() - _t0 < _wait:
+                    if _current_kill_gen() != kill_snap: break
+                    time.sleep(0.1)
+        
+        if not result:
+            result = {'ok': False, 'error': 'all_attempts_failed', 'detail': last_reason}
+
+        with LOGIN_TASKS_LOCK:
+            LOGIN_TASKS[task_id] = {'status': 'done', 'result': result}
+    except Exception as e:
+        with LOGIN_TASKS_LOCK:
+            LOGIN_TASKS[task_id] = {'status': 'done', 'result': {'ok': False, 'error': str(e)}}
+
 @app.route('/api/login', methods=['POST'])
 def api_login():
     d = request.get_json(force=True)
@@ -960,30 +1000,24 @@ def api_login():
             except Exception as e:
                 print(f"  \033[91m* Direct login retry failed: {e}\033[0m", flush=True)
 
-    MAX_ATTEMPTS = 3
-    last_reason = 'unknown'
-    for attempt in range(1, MAX_ATTEMPTS + 1):
-        kill_snap = _current_kill_gen()
-        kind, payload, status_code, current_sid = _try_login_once(account, password, kill_snap, email_code, req_proxies)
-        if kind == 'json':
-            _record_alive()
-            return jsonify({'ok': True, 'status_code': status_code, 'body': payload, 'attempts_used': attempt, 'sid': current_sid})
-        if kind == 'done':
-            _record_alive()
-            payload['attempts_used'] = attempt
-            payload['sid'] = current_sid
-            return jsonify(payload)
-        last_reason = payload
-        if payload == 'killed_by_user':
-            return jsonify({'ok': False, 'error': 'killed_by_user', 'retryable': True}), 503
-        if attempt < MAX_ATTEMPTS:
-            _wait = 1.5 * attempt
-            _t0 = time.time()
-            while time.time() - _t0 < _wait:
-                if _current_kill_gen() != kill_snap: break
-                time.sleep(0.1)
+    task_id = uuid.uuid4().hex
+    with LOGIN_TASKS_LOCK:
+        LOGIN_TASKS[task_id] = {'status': 'pending', 'result': None}
+    
+    threading.Thread(target=_bg_login_task, args=(task_id, account, password, email_code, req_proxies), daemon=True).start()
+    return jsonify({'ok': True, 'status': 'pending', 'task_id': task_id})
 
-    return jsonify({'ok': False, 'error': 'all_attempts_failed', 'detail': last_reason}), 502
+@app.route('/api/task/<task_id>', methods=['GET'])
+def api_task_status(task_id):
+    with LOGIN_TASKS_LOCK:
+        task = LOGIN_TASKS.get(task_id)
+        if not task:
+            return jsonify({'ok': False, 'error': 'task_not_found'}), 404
+        if task['status'] == 'done':
+            res = task['result']
+            del LOGIN_TASKS[task_id]
+            return jsonify(res)
+        return jsonify({'ok': True, 'status': 'pending'})
 
 @app.route('/api/token', methods=['POST'])
 def api_recv_token():
