@@ -1,13 +1,12 @@
 # -*- coding: utf-8 -*-
 # author: Tyraaah
 """
-hostserver.py — WAF Solver (browser-backed warm-page pool) + login proxy
-Patched: Exact login payload, custom_bind_email routed via browser.
+hostserver.py — WAF Solver + proxy-rotated browser contexts
 """
 import hashlib, json, sys, time, random, string, threading, uuid, os, re, tempfile, shutil, subprocess, gzip, queue, math, asyncio
 from collections import deque as _deque
 from flask import Flask, Response, request, jsonify
-from urllib.parse import quote as _url_quote
+from urllib.parse import quote as _url_quote, urlparse
 from datetime import datetime
 
 for _stream in (sys.stdout, sys.stderr):
@@ -83,19 +82,39 @@ def _save_token_url(token_data):
     except queue.Full: pass
 
 PROXIES = []
+
 def _load_proxies(path):
     global PROXIES
     try:
         with open(path, 'r') as f: raw = [line.strip() for line in f if line.strip()]
         seen = set()
         for p in raw:
-            if p not in seen: seen.add(p); PROXIES.append(f"http://{p}")
-        print(f"  \033[93m* Loaded {len(PROXIES)} unique proxies from {path}\033[0m", flush=True)
-    except FileNotFoundError: print(f"  \033[91m* Proxy file not found: {path}\033[0m", flush=True)
+            if p not in seen:
+                seen.add(p)
+                if not p.startswith("http"): p = f"http://{p}"
+                PROXIES.append(p)
+        print(f"  \033[93m* Loaded {len(PROXIES)} proxies from {path}\033[0m", flush=True)
+    except FileNotFoundError:
+        print(f"  \033[91m* proxies.txt not found, running direct\033[0m", flush=True)
+
+_load_proxies(os.path.join(HERE, 'proxies.txt'))
 
 def _get_proxy():
     if not PROXIES: return None
-    return {'http': random.choice(PROXIES), 'https': random.choice(PROXIES)}
+    p = random.choice(PROXIES)
+    return {'http': p, 'https': p}
+
+def _get_playwright_proxy():
+    if not PROXIES: return None
+    p = random.choice(PROXIES)
+    try:
+        u = urlparse(p)
+        cfg = {"server": f"{u.scheme}://{u.hostname}:{u.port}"}
+        if u.username: cfg["username"] = u.username
+        if u.password: cfg["password"] = u.password
+        return cfg
+    except Exception:
+        return None
 
 DEVICES = [
     {'model':'SM-A055F','build':'AP3A.240905.015.A2','ver':'15','imp':'chrome','cv':'131.0.6778.200','brand':'"Chromium";v="131","Not_A Brand";v="24"'},
@@ -315,7 +334,8 @@ async def _get_waf_browser():
     return _waf_browser
 
 async def _make_warm_page(browser, wid=0):
-    ctx = await browser.new_context(has_touch=True)
+    proxy = _get_playwright_proxy()
+    ctx = await browser.new_context(has_touch=True, proxy=proxy)
     page = await ctx.new_page()
     page.set_default_timeout(25000)
     try: await page.goto(LOGIN_PAGE, wait_until="domcontentloaded", timeout=30000)
@@ -907,7 +927,6 @@ def api_login():
             dev = info['dev']
             ua = info['ua']
             
-            # EXACT PAYLOAD FROM CAPTURED REQUEST
             op = "new_email_code_login_confirm"
             p = {"account": account, "channel": "", "token": str(email_code), "scence_type": "1"}
             sign = _waf_sign(op, p)
