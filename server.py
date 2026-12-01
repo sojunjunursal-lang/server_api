@@ -823,4 +823,114 @@ def api_bind_email():
     # ── Phase 2: confirm code ─────────────────────────────────────────
     tried = []
     for op in confirm_ops:
-        for code_key in ('code', 'email_code', 'token',
+        for code_key in ('code', 'email_code', 'token', 'verify_code'):
+            tried.append(f'{op}[{code_key}]')
+            params = {
+                'account': '',
+                'game_token': '',
+                'email': email,
+                'ntf': None,
+                'country': country,
+                code_key: str(email_code),
+            }
+            print(f"  \033[94m* CONFIRM op={op} key={code_key}\033[0m", flush=True)
+            res, err = _browser_op(op, params, cookies=cookies, target_url=target_url)
+            if err:
+                print(f"    \033[91m  err: {err}\033[0m", flush=True)
+                continue
+            try:
+                j = json.loads(res)
+            except Exception:
+                continue
+            code_val = j.get('code')
+            if code_val == 0:
+                print(f"  \033[92m* BIND SUCCESS op={op} key={code_key}\033[0m", flush=True)
+                return jsonify({
+                    'ok': True, 'stage': 'bound',
+                    'op_used': op, 'code_key': code_key,
+                    'response': j,
+                })
+            print(f"    \033[96m  res: {(res or '')[:150]}\033[0m", flush=True)
+            msg = str(j.get('message', '')).lower()
+            if 'invalidop' in msg or 'invalid_param_op' in msg:
+                break  # try next op
+    return jsonify({
+        'ok': False, 'error': 'no_working_confirm_op',
+        'tried': tried,
+        'hint': 'capture the confirm op in browser devtools and pass as op_confirm',
+    }), 502
+
+@app.route('/api/browser_op', methods=['POST'])
+def api_browser_op():
+    d = request.get_json(force=True) or {}
+    if not d.get('op') or not d.get('params'):
+        return jsonify({'ok': False, 'error': 'missing op/params'}), 400
+    res, err = _browser_op(d['op'], d['params'],
+                          cookies=d.get('cookies'),
+                          target_url=d.get('target_url'))
+    if err:
+        return jsonify({'ok': False, 'error': err}), 500
+    return Response(res or '', status=200, content_type='application/json')
+
+@app.route('/api/capture_bind', methods=['POST'])
+def api_capture_bind():
+    d = request.get_json(force=True) or {}
+    account  = d.get('account')
+    password = d.get('password')
+    email    = d.get('email', 'test@example.com')
+    country  = d.get('country', 'in')
+    if not account or not password:
+        return jsonify({'ok': False, 'error': 'missing account/password'}), 400
+    if not _HAS_BROWSER:
+        return jsonify({'ok': False, 'error': 'browser_not_available'}), 502
+    loop = _ensure_waf_loop()
+    fut  = asyncio.run_coroutine_threadsafe(
+        _async_capture_bind(account, password, email, country), loop)
+    try:
+        return jsonify(fut.result(timeout=180))
+    except Exception as e:
+        return jsonify({'ok': False, 'error': str(e)}), 500
+
+@app.route('/api/kill', methods=['POST'])
+def api_kill():
+    global _warm_queue, _warm_init
+    old = _warm_queue
+    _warm_queue = None
+    _warm_init  = None
+    if old is not None:
+        async def _drain():
+            try:
+                while not old.empty():
+                    try:
+                        ctx, page, wid, uses = old.get_nowait()
+                        try: await ctx.close()
+                        except Exception: pass
+                    except Exception:
+                        break
+            except Exception:
+                pass
+        try:
+            asyncio.run_coroutine_threadsafe(_drain(), _ensure_waf_loop())
+        except Exception:
+            pass
+    return jsonify({'ok': True})
+
+@app.route('/api/status')
+def api_status():
+    return jsonify({
+        'ok': True,
+        'browser_available': _HAS_BROWSER,
+        'warm_pool_ready': _warm_queue is not None,
+        'warm_pool_size': _warm_queue.qsize() if _warm_queue else 0,
+        'port': PORT,
+    })
+
+@app.route('/')
+def page_root():
+    return Response("hostserver running (login + bind only)", content_type='text/plain')
+
+# ══════════════════════════════════════════════════════════════════════════
+if __name__ == '__main__':
+    print(f"  \033[92m* Server running on port {PORT}\033[0m")
+    print(f"  \033[92m* Endpoints: /api/login /api/bind_email /api/browser_op /api/capture_bind\033[0m")
+    app.run(host='0.0.0.0', port=PORT, threaded=True, use_reloader=False)
