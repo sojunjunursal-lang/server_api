@@ -99,14 +99,17 @@ def _load_proxies(path):
 
 _load_proxies(os.path.join(HERE, 'proxies.txt'))
 
-def _get_proxy():
-    if not PROXIES: return None
-    p = random.choice(PROXIES)
+def _get_proxy(req_proxies=None):
+    pool = req_proxies if req_proxies else PROXIES
+    if not pool: return None
+    p = random.choice(pool)
+    if not p.startswith("http"): p = f"http://{p}"
     return {'http': p, 'https': p}
 
-def _get_playwright_proxy():
-    if not PROXIES: return None
-    p = random.choice(PROXIES)
+def _get_playwright_proxy(req_proxies=None):
+    pool = req_proxies if req_proxies else PROXIES
+    if not pool: return None
+    p = random.choice(pool)
     try:
         u = urlparse(p)
         cfg = {"server": f"{u.scheme}://{u.hostname}:{u.port}"}
@@ -333,8 +336,8 @@ async def _get_waf_browser():
     if _waf_browser is None: _waf_browser = await launch_async(headless=False, humanize=True)
     return _waf_browser
 
-async def _make_warm_page(browser, wid=0):
-    proxy = _get_playwright_proxy()
+async def _make_warm_page(browser, wid=0, req_proxies=None):
+    proxy = _get_playwright_proxy(req_proxies)
     ctx = await browser.new_context(has_touch=True, proxy=proxy)
     page = await ctx.new_page()
     page.set_default_timeout(25000)
@@ -369,7 +372,10 @@ async def _init_warm_pool():
         print(f"  \033[92m* Warm pool ready ({WARM_SIZE} pages)\033[0m", flush=True)
     asyncio.ensure_future(_prime())
 
-async def _acquire_warm():
+async def _acquire_warm(req_proxies=None):
+    if req_proxies:
+        browser = _warm_browser or await _get_waf_browser()
+        return await _make_warm_page(browser, 0, req_proxies)
     if _warm_queue is None: await _init_warm_pool()
     try: await asyncio.wait_for(_warm_init.wait(), timeout=30)
     except asyncio.TimeoutError: pass
@@ -378,11 +384,13 @@ async def _acquire_warm():
         browser = _warm_browser or await _get_waf_browser()
         return await _make_warm_page(browser, 0)
 
-async def _rearm(ctx, page, wid, uses):
+async def _rearm(ctx, page, wid, uses, req_proxies=None):
     try:
-        if uses + 1 >= WARM_REBUILD_USE:
+        if uses + 1 >= WARM_REBUILD_USE or req_proxies:
             try: await ctx.close()
             except Exception: pass
+            if req_proxies:
+                return
             browser = _warm_browser or await _get_waf_browser()
             _warm_queue.put_nowait(await _make_warm_page(browser, wid))
             return
@@ -404,13 +412,15 @@ async def _rearm(ctx, page, wid, uses):
     except Exception:
         try: await ctx.close()
         except Exception: pass
+        if req_proxies:
+            return
         try:
             browser = _warm_browser or await _get_waf_browser()
             _warm_queue.put_nowait(await _make_warm_page(browser, wid))
         except Exception: pass
 
-def _spawn_rearm(ctx, page, wid, uses):
-    asyncio.ensure_future(_rearm(ctx, page, wid, uses))
+def _spawn_rearm(ctx, page, wid, uses, req_proxies=None):
+    asyncio.ensure_future(_rearm(ctx, page, wid, uses, req_proxies))
 
 FETCH_HEADERS = {
     "Content-Type": "application/json", "Accept": "application/json, text/plain, */*",
@@ -753,7 +763,7 @@ def _fetch_waf():
     try: return fut.result(timeout=WAF_FETCH_TIMEOUT_S + 30)
     except Exception as e: return None, {}, f"timeout_or_error:{e}", None
 
-async def _async_browser_login(account, password, email_code=None):
+async def _async_browser_login(account, password, email_code=None, req_proxies=None):
     if not _HAS_BROWSER: return None, {}, "browser_not_available", None
     sid = uuid.uuid4().hex[:16]
     dev = random.choice(DEVICES)
@@ -761,8 +771,8 @@ async def _async_browser_login(account, password, email_code=None):
 
     try:
         await _get_waf_browser()
-        await _init_warm_pool()
-        ctx, page, wid, uses = await _acquire_warm()
+        if not req_proxies: await _init_warm_pool()
+        ctx, page, wid, uses = await _acquire_warm(req_proxies)
     except Exception as e: return None, {}, f"pool_acquire:{type(e).__name__}:{str(e)[:120]}", sid
 
     txt = ""
@@ -798,31 +808,31 @@ async def _async_browser_login(account, password, email_code=None):
 
         cookies = await _collect_cookies(ctx)
         try:
-            sess = Session(impersonate=dev['imp'], verify=False, proxies=_get_proxy())
+            sess = Session(impersonate=dev['imp'], verify=False, proxies=_get_proxy(req_proxies))
             for k, v in cookies.items(): sess.cookies.set(k, v)
-            _store_session(sid, dev, _get_proxy(), _make_ua(dev), sess)
+            _store_session(sid, dev, _get_proxy(req_proxies), _make_ua(dev), sess)
         except Exception: pass
 
-        _spawn_rearm(ctx, page, wid, uses)
+        _spawn_rearm(ctx, page, wid, uses, req_proxies)
 
         if not txt: return None, cookies, "timeout_poll", sid
         if txt.startswith("FETCH_ERR"): return None, cookies, txt, sid
         return txt, cookies, None, sid
     except Exception as e:
-        try: _spawn_rearm(ctx, page, wid, uses)
+        try: _spawn_rearm(ctx, page, wid, uses, req_proxies)
         except Exception: pass
         return None, {}, f"browser_error:{type(e).__name__}:{str(e)[:120]}", sid
 
-def _browser_login(account, password, email_code=None):
+def _browser_login(account, password, email_code=None, req_proxies=None):
     if not _HAS_BROWSER: return None, {}, "browser_not_available", None
     loop = _ensure_waf_loop()
-    fut  = asyncio.run_coroutine_threadsafe(_async_browser_login(account, password, email_code), loop)
+    fut  = asyncio.run_coroutine_threadsafe(_async_browser_login(account, password, email_code, req_proxies), loop)
     try: return fut.result(timeout=WAF_FETCH_TIMEOUT_S + 60)
     except Exception as e: return None, {}, f"timeout_or_error:{e}", None
 
-def _try_login_once(account, password, kill_gen_snapshot, email_code=None):
+def _try_login_once(account, password, kill_gen_snapshot, email_code=None, req_proxies=None):
     pid = uuid.uuid4().hex[:12]
-    txt, cookies, err, sid = _browser_login(account, password, email_code)
+    txt, cookies, err, sid = _browser_login(account, password, email_code, req_proxies)
     if err: return ('retry', f'browser_{err}', None, sid)
 
     layer = _classify(txt or "")
@@ -835,7 +845,7 @@ def _try_login_once(account, password, kill_gen_snapshot, email_code=None):
     dev = random.choice(DEVICES)
     ua = _make_ua(dev)
     lang_hdr = random.choice(['en-US,en;q=0.9', 'id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7'])
-    proxy = _get_proxy()
+    proxy = _get_proxy(req_proxies)
 
     try: sess = Session(impersonate=dev['imp'], verify=False, proxies=proxy)
     except Exception as e: return ('retry', f'session_init:{e}', None, sid)
@@ -919,6 +929,7 @@ def api_login():
     password = d['password']
     email_code = d.get('email_code')
     sid = d.get('sid')
+    req_proxies = d.get('proxies', None)
 
     if sid and email_code:
         with waf_sessions_lock: info = waf_sessions.get(sid)
@@ -953,7 +964,7 @@ def api_login():
     last_reason = 'unknown'
     for attempt in range(1, MAX_ATTEMPTS + 1):
         kill_snap = _current_kill_gen()
-        kind, payload, status_code, current_sid = _try_login_once(account, password, kill_snap, email_code)
+        kind, payload, status_code, current_sid = _try_login_once(account, password, kill_snap, email_code, req_proxies)
         if kind == 'json':
             _record_alive()
             return jsonify({'ok': True, 'status_code': status_code, 'body': payload, 'attempts_used': attempt, 'sid': current_sid})
