@@ -22,7 +22,7 @@ from pydantic import BaseModel
 HOST          = os.getenv("HOST", "0.0.0.0")
 PORT          = int(os.getenv("PORT", "8000"))
 POOL_SIZE     = int(os.getenv("POOL_SIZE", "5"))
-HEADLESS      = os.getenv("HEADLESS", "1") == "1"
+HEADLESS      = os.getenv("HEADLESS", "0") == "0"
 CHECK_TIMEOUT = int(os.getenv("CHECK_TIMEOUT", "75"))
 
 logging.basicConfig(
