@@ -42,7 +42,7 @@ try:
 except ImportError:
     sys.exit('missing pyTelegramBotAPI — pip install pyTelegramBotAPI')
 
-BOT_TOKEN = os.getenv('BOT_TOKEN', '').strip()
+BOT_TOKEN = os.getenv('BOT_TOKEN', '8928614424:AAHVZf7B62hVN08CW7Ky-HUhlLzaCb9BbkU').strip()
 if not BOT_TOKEN:
     sys.exit('BOT_TOKEN env var missing')
 
