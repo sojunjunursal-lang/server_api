@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# pip install fastapi "uvicorn[standard]" cloakbrowser==0.6.5 pydantic playwright aiohttp
+# pip install fastapi "uvicorn[standard]" cloakbrowser==0.6.5 pydantic playwright
 # uvicorn codm_server:app --host 0.0.0.0 --port 8000 --workers 1
 
 from __future__ import annotations
@@ -13,11 +13,9 @@ import random
 import re
 import time
 import uuid
-import urllib.parse
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional, Tuple
 
-import aiohttp
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -28,6 +26,7 @@ POOL_SIZE     = int(os.getenv("POOL_SIZE", "1"))
 HEADLESS      = os.getenv("HEADLESS", "0") == "1"
 CHECK_TIMEOUT = int(os.getenv("CHECK_TIMEOUT", "90"))
 CLOAK_LICENSE = os.getenv("CLOAKBROWSER_LICENSE_KEY") or None
+COOKIE_FILE   = os.getenv("COOKIE_FILE", "fresh_cookie.txt")
 os.environ.setdefault("CLOAKBROWSER_SUPPRESS_FONT_WARNING", "1")
 
 logging.basicConfig(
@@ -132,68 +131,39 @@ async def _maybe_await(x: Any) -> Any:
     return x
 
 
-# ── DataDome Auto-Fetch ─────────────────────────────────────────────────
-async def fetch_datadome_cookie(retries: int = 3) -> Optional[str]:
+# ── DataDome Cookie Loader ──────────────────────────────────────────────
+def load_datadome_cookie() -> Optional[str]:
     """
-    Fetches a fresh DataDome cookie for Garena by calling the same endpoint
-    the official JS tag uses (https://dd.garena.com/js/).
+    Reads the DataDome cookie from fresh_cookie.txt.
+    Handles raw tokens, 'datadome=...', or full Set-Cookie strings.
     """
-    url = "https://dd.garena.com/js/"
-    headers = {
-        "accept": "*/*",
-        "accept-encoding": "gzip, deflate, br, zstd",
-        "accept-language": "en-US,en;q=0.9",
-        "content-type": "application/x-www-form-urlencoded",
-        "origin": "https://sso.garena.com",
-        "referer": "https://sso.garena.com/",
-        "sec-ch-ua": '"Google Chrome";v="129", "Not=A?Brand";v="8", "Chromium";v="129"',
-        "sec-ch-ua-mobile": "?0",
-        "sec-ch-ua-platform": '"Windows"',
-        "sec-fetch-dest": "empty",
-        "sec-fetch-mode": "cors",
-        "sec-fetch-site": "same-site",
-        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36",
-    }
+    if not os.path.exists(COOKIE_FILE):
+        log.warning(f"{COOKIE_FILE} not found. Slider CAPTCHA will likely appear.")
+        return None
 
-    js_data = {
-        "ttst": 76.7, "ifov": False, "hc": 4, "br_oh": 824, "br_ow": 1536,
-        "ua": headers["user-agent"], "wbd": False, "dp0": True,
-        "tagpu": 5.738, "wdif": False, "npmtm": False, "br_h": 738,
-        "br_w": 260, "isf": False, "nddc": 1, "rs_h": 864, "rs_w": 1536,
-        "lg": "en-US", "pr": 1.25, "tz": -480, "ext": 0, "dvm": 1,
-        "dvc": 1, "jsf": 1, "jsv": "4.35.4"
-    }
-    payload = {
-        "jsData": json.dumps(js_data, separators=(",", ":")),
-        "eventCounters": "[]",
-        "jsType": "ch",
-        "cid": "KOWn3t9QNk3dJJJEkpZJpspfb2HPZIVs0KSR7RYTscx5iO7o84cw95j40zFFG7mpfbKxmfhAOs~bM8Lr8cHia2JZ3Cq2LAn5k6XAKkONfSSad99Wu36EhKYyODGCZwae",
-        "ddk": "AE3F04AD3F0D3A462481A337485081",
-        "Referer": "https://sso.garena.com/",
-        "request": "/",
-        "responsePage": "origin",
-        "ddv": "4.35.4",
-    }
-    data = "&".join(f"{k}={urllib.parse.quote(str(v))}" for k, v in payload.items())
+    try:
+        with open(COOKIE_FILE, "r", encoding="utf-8") as f:
+            raw = f.read().strip()
+        
+        if not raw:
+            return None
 
-    for attempt in range(retries):
-        try:
-            async with aiohttp.ClientSession(headers=headers) as session:
-                async with session.post(url, data=data, timeout=15) as resp:
-                    if resp.status != 200:
-                        log.debug(f"datadome fetch status: {resp.status}")
-                        continue
-                    body = await resp.json()
-                    cookie_string = body.get("cookie", "")
-                    if "datadome=" not in cookie_string:
-                        continue
-                    for part in cookie_string.split(";"):
-                        if part.strip().startswith("datadome="):
-                            return part.strip().split("=", 1)[1]
-        except Exception as e:
-            log.debug(f"datadome fetch error: {e}")
-            await asyncio.sleep(1.0 * (attempt + 1))
-    return None
+        # If it's a full Set-Cookie string, extract the datadome value
+        if ";" in raw:
+            for part in raw.split(";"):
+                part = part.strip()
+                if part.startswith("datadome="):
+                    return part.split("=", 1)[1]
+        
+        # If it's just "datadome=VALUE"
+        if raw.startswith("datadome="):
+            return raw.split("=", 1)[1]
+
+        # Otherwise, assume it's the raw token
+        return raw
+    except Exception as e:
+        log.error(f"Error reading {COOKIE_FILE}: {e}")
+        return None
 
 
 async def _fetch_json(page: Any, url: str) -> Optional[Any]:
@@ -253,7 +223,7 @@ def _mask_phone(phone: str) -> str:
     return f"+{digits[:-6]}{'*' * 4}{digits[-2:]}"
 
 
-# ── Slider Solver ───────────────────────────────────────────────────────
+# ── Slider Solver Fallback ──────────────────────────────────────────────
 _SLIDER_FIND_JS = r"""() => {
   const sels = [
     '#aliyunCaptcha-sliding-slider',
@@ -464,12 +434,12 @@ async def do_check(browser: Any, account: str, password: str) -> Dict[str, Any]:
     page = None
     ctx = None
     try:
-        # 1. Fetch DataDome Cookie
-        dd_cookie = await fetch_datadome_cookie()
+        # 1. Load DataDome Cookie from file
+        dd_cookie = load_datadome_cookie()
         if dd_cookie:
-            log.info("fetched datadome cookie successfully")
+            log.info("Loaded datadome cookie from file.")
         else:
-            log.warning("could not fetch datadome cookie, slider may appear")
+            log.warning("No datadome cookie found in file. Slider may appear.")
 
         # 2. Build context and inject cookie
         new_page = getattr(browser, "new_page", None)
@@ -768,7 +738,7 @@ async def lifespan(app: FastAPI):
         await pool.stop()
 
 
-app = FastAPI(title="CODM Checker Server", version="1.4.1", lifespan=lifespan)
+app = FastAPI(title="CODM Checker Server", version="1.4.2", lifespan=lifespan)
 
 
 class CheckRequest(BaseModel):
