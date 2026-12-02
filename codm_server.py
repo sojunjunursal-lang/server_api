@@ -8,7 +8,6 @@ import asyncio
 import json
 import logging
 import os
-import random
 import re
 import time
 from contextlib import asynccontextmanager
@@ -25,6 +24,10 @@ POOL_SIZE     = int(os.getenv("POOL_SIZE", "5"))
 HEADLESS      = os.getenv("HEADLESS", "0") == "0"
 CHECK_TIMEOUT = int(os.getenv("CHECK_TIMEOUT", "75"))
 
+# cloakbrowser license key (free via `python -m cloakbrowser login`)
+# If already logged in on this machine, can omit it here.
+CLOAK_LICENSE = os.getenv("CLOAKBROWSER_LICENSE_KEY") or None
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -32,12 +35,14 @@ logging.basicConfig(
 log = logging.getLogger("codm-server")
 
 
-# ── CloakBrowser import (handles both module layouts) ───────────────────
+# ── CloakBrowser import ─────────────────────────────────────────────────
+# Correct API: from cloakbrowser import launch
 try:
-    from cloakbrowser import CloakBrowser as _CB
-except Exception:
-    import cloakbrowser as _cbm
-    _CB = getattr(_cbm, "CloakBrowser")
+    from cloakbrowser import launch as cloak_launch
+except ImportError as exc:
+    raise SystemExit(
+        "cloakbrowser not installed. run: pip install cloakbrowser"
+    ) from exc
 
 
 # ── Browser pool ────────────────────────────────────────────────────────
@@ -58,6 +63,7 @@ class BrowserPool:
             log.info(f"  [{i+1}/{self.size}] ready")
 
     async def _launch_one(self, idx: int) -> Any:
+        # launch() returns a Playwright browser context (same API).
         kwargs: Dict[str, Any] = {
             "headless": HEADLESS,
             "args": [
@@ -67,11 +73,14 @@ class BrowserPool:
                 "--disable-gpu",
             ],
         }
-        browser = _CB(**kwargs)
-        result = browser.start()
+        if CLoak_LICENSE := CLoak_LICENSE:  # local alias to avoid shadowing
+            kwargs["license_key"] = CLoak_LICENSE
+
+        # launch() might be synchronous or return an awaitable.
+        result = cloak_launch(**kwargs)
         if asyncio.iscoroutine(result):
             result = await result
-        return browser
+        return result
 
     async def acquire(self) -> Any:
         return await self._queue.get()
@@ -82,7 +91,7 @@ class BrowserPool:
     async def stop(self) -> None:
         for browser in self._all:
             try:
-                result = browser.stop()
+                result = browser.close()
                 if asyncio.iscoroutine(result):
                     await result
             except Exception:
@@ -179,7 +188,14 @@ async def do_check(browser: Any, account: str, password: str) -> Dict[str, Any]:
     t0 = time.time()
     page = None
     try:
-        page = await _maybe_await(browser.new_page())
+        # launch() returns a context with the Playwright API.
+        # If it's a Browser, new_page() works; if it's a BrowserContext, page works.
+        try:
+            page = await _maybe_await(browser.new_page())
+        except AttributeError:
+            pages = getattr(browser, "pages", [])
+            page = pages[0] if pages else await _maybe_await(browser.new_page())
+
         await _maybe_await(page.set_default_timeout(30000))
         await _maybe_await(page.set_default_navigation_timeout(45000))
 
