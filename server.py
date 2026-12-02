@@ -1,14 +1,11 @@
 # -*- coding: utf-8 -*-
 # author: Tyraaah
 """
-hostserver.py — WAF Solver (browser-backed warm-page pool) + login proxy
-
-Proxy passthrough added:
-  - /api/login and /check accept an optional "proxy" field.
-  - When set, the browser-backed login uses a FRESH context configured
-    with that proxy (real API sees the user's IP, not the server's).
-  - Without a proxy: warm pool is used as before, direct.
-  - Logs "[login] No proxy, using direct" so it is visible in stderr.
+hostserver.py — WAF Solver + login proxy
+Proxy and Browser fixes:
+- Shortened goto timeout to 15s for proxies.
+- Proxy timeouts return instantly instead of hanging.
+- Browser watchdog restarts cloakbrowser after 20 crashes/errors.
 """
 import hashlib, json, sys, time, random, string, threading, uuid, os, re, tempfile, shutil, subprocess, gzip, queue, math, asyncio
 from collections import deque as _deque
@@ -62,15 +59,9 @@ def _reset_cycle():
         return old
 
 # ══════════════════════════════════════════════════════════════════════════
-#  PROXY HELPERS  (NEW)
+#  PROXY HELPERS
 # ══════════════════════════════════════════════════════════════════════════
 def _normalize_proxy(proxy_str):
-    """Return a URL-form proxy string or None. Accepts:
-        user:pass@host:port
-        http://user:pass@host:port
-        host:port:user:pass          (colon form common in proxy dumps)
-        host:port
-    """
     if not proxy_str:
         return None
     p = str(proxy_str).strip()
@@ -78,16 +69,13 @@ def _normalize_proxy(proxy_str):
         return None
     if p.startswith(('http://', 'https://', 'socks5://', 'socks4://')):
         return p
-    # host:port:user:pass (4 parts) → user:pass@host:port
     parts = p.split(':')
     if len(parts) == 4:
         host, port, user, pw = parts
         return f"http://{user}:{pw}@{host}:{port}"
-    # default: assume host:port, wrap in http://
     return "http://" + p
 
 def _parse_proxy_for_browser(proxy_str):
-    """Playwright new_context(proxy=...) dict, or None."""
     url = _normalize_proxy(proxy_str)
     if not url:
         return None
@@ -106,7 +94,6 @@ def _parse_proxy_for_browser(proxy_str):
         return None
 
 def _make_proxy_dict(proxy_str):
-    """curl_cffi requests proxies dict, or None."""
     url = _normalize_proxy(proxy_str)
     if not url:
         return None
@@ -336,8 +323,7 @@ def record_login_verdict(kind):
             return False
         _dead_streak = 0
         _dead_first_ts = 0.0
-    print(f"  \033[91m* DEAD BATCH: {streak} INVALID in {span:.0f}s with 0 VALID "
-          f"* resetting\033[0m", flush=True)
+    print(f"  \033[91m* DEAD BATCH: {streak} INVALID in {span:.0f}s with 0 VALID * resetting\033[0m", flush=True)
     try:
         _log(f"dead batch detected: {streak} invalid / {span:.0f}s", False)
     except Exception:
@@ -430,6 +416,23 @@ _waf_loop_ready   = threading.Event()
 _warm_queue   = None
 _warm_init    = None
 _warm_browser = None
+
+# ── BROWSER WATCHDOG ───────────────────────────────────────────────────────
+_browser_errors = 0
+_browser_error_lock = threading.Lock()
+
+def _record_browser_error(reason=""):
+    global _browser_errors, _waf_browser, _warm_queue, _warm_init
+    with _waf_browser_lock:
+        _browser_errors += 1
+        print(f"  \033[93m* BROWSER ERROR ({_browser_errors}/20): {reason}\033[0m", flush=True)
+        if _browser_errors >= 20:
+            print("  \033[91m* WATCHDOG: 20 browser errors reached, restarting cloakbrowser...\033[0m", flush=True)
+            _browser_errors = 0
+            _waf_browser = None
+            _warm_queue = None
+            _warm_init = None
+# ───────────────────────────────────────────────────────────────────────────
 
 def _ensure_waf_loop():
     global _waf_loop
@@ -799,6 +802,7 @@ async def _async_fetch_waf_browser():
         await _init_warm_pool()
         ctx, page, wid, uses = await _acquire_warm()
     except Exception as e:
+        _record_browser_error("pool_acquire")
         return None, {}, f"pool_acquire:{type(e).__name__}:{str(e)[:120]}", sid
     txt = ""
     try:
@@ -825,6 +829,9 @@ async def _async_fetch_waf_browser():
                 await page.evaluate(fetch_js)
             except Exception as e:
                 dbg(f"w{wid} waf attempt{attempt} eval err: {str(e)[:80]}")
+                _record_browser_error("waf_eval_crash")
+                if "Target crashed" in str(e) or "Target closed" in str(e):
+                    break
                 await asyncio.sleep(0.3)
                 continue
             per_attempt_budget = max(15, WAF_FETCH_TIMEOUT_S - 5)
@@ -873,6 +880,7 @@ async def _async_fetch_waf_browser():
             html = "<html><body>waf_clear</body></html>"
         return _inject_base(html), cookies, None, sid
     except Exception as e:
+        _record_browser_error("waf_loop_crash")
         try: _spawn_rearm(ctx, page, wid, uses)
         except Exception: pass
         return None, {}, f"browser_error:{type(e).__name__}:{str(e)[:120]}", sid
@@ -893,16 +901,6 @@ def _fetch_waf():
 #  BROWSER-BACKED LOGIN — proxy-aware
 # ══════════════════════════════════════════════════════════════════════════
 async def _async_browser_login(account, password, user_proxy=None):
-    """Fire the login POST inside a warm Chromium page.
-
-    Proxy behaviour:
-      user_proxy set   → a FRESH context is created with that proxy; warm
-                         pool is bypassed (pool pages are direct and cannot
-                         be re-pointed at a different egress).
-      user_proxy unset → warm pool as before, direct.
-
-    Returns (text, cookies, error, sid).
-    """
     if not _HAS_BROWSER:
         return None, {}, "browser_not_available", None
 
@@ -925,16 +923,22 @@ async def _async_browser_login(account, password, user_proxy=None):
             browser = await _get_waf_browser()
             ctx = await browser.new_context(has_touch=True, proxy=proxy_cfg)
             page = await ctx.new_page()
-            page.set_default_timeout(25000)
+            page.set_default_timeout(15000)  # lowered from 25000
             try:
-                await page.goto(LOGIN_PAGE, wait_until="domcontentloaded", timeout=30000)
+                await page.goto(LOGIN_PAGE, wait_until="domcontentloaded", timeout=15000)
             except Exception as e:
                 dbg(f"proxy ctx goto failed: {str(e)[:120]}")
+                try: await ctx.close()
+                except Exception: pass
+                _record_browser_error("proxy_goto_timeout")
+                return None, {}, f"proxy_dead_or_timeout", sid
             fresh_ctx = True
             print(f"  \033[95m* LOGIN proxy ctx ready ({proxy_cfg.get('server')})\033[0m", flush=True)
         except TypeError as e:
+            _record_browser_error("proxy_ctx_unsupported")
             return None, {}, f"proxy_ctx_unsupported:{str(e)[:120]}", sid
         except Exception as e:
+            _record_browser_error("proxy_ctx_crash")
             return None, {}, f"proxy_ctx:{type(e).__name__}:{str(e)[:120]}", sid
     else:
         print(f"  \033[93m* [login] No proxy, using direct\033[0m", flush=True)
@@ -943,6 +947,7 @@ async def _async_browser_login(account, password, user_proxy=None):
             await _init_warm_pool()
             ctx, page, wid, uses = await _acquire_warm()
         except Exception as e:
+            _record_browser_error("pool_acquire_direct")
             return None, {}, f"pool_acquire:{type(e).__name__}:{str(e)[:120]}", sid
 
     txt = ""
@@ -971,6 +976,9 @@ async def _async_browser_login(account, password, user_proxy=None):
                 await page.evaluate(fetch_js)
             except Exception as e:
                 dbg(f"w{wid} attempt{attempt} fetch eval err: {str(e)[:80]}")
+                _record_browser_error("login_eval_crash")
+                if "Target crashed" in str(e) or "Target closed" in str(e):
+                    break
                 await asyncio.sleep(0.3)
                 continue
 
@@ -1026,6 +1034,7 @@ async def _async_browser_login(account, password, user_proxy=None):
         return txt, cookies, None, sid
 
     except Exception as e:
+        _record_browser_error("login_crash")
         if fresh_ctx:
             try: await ctx.close()
             except Exception: pass
@@ -1402,8 +1411,6 @@ def api_consume_url():
     })
 
 def _try_login_once(account, password, kill_gen_snapshot, user_proxy=None):
-    """One login attempt. user_proxy is forwarded to the browser flow and to
-    the fallback curl_cffi Session + pending-login queue entry."""
     pid = uuid.uuid4().hex[:12]
 
     txt, cookies, err, sid = _browser_login(account, password, user_proxy)
@@ -1501,9 +1508,6 @@ def _try_login_once(account, password, kill_gen_snapshot, user_proxy=None):
     _record_timeout()
     return ('retry', 'captcha_timeout', None)
 
-# ══════════════════════════════════════════════════════════════════════════
-#  /api/login, /check, /api/check  — proxy-aware
-# ══════════════════════════════════════════════════════════════════════════
 def _run_login(account, password, user_proxy):
     MAX_ATTEMPTS = 3
     last_reason = 'unknown'
@@ -1549,7 +1553,6 @@ def _run_login(account, password, user_proxy):
 @app.route('/api/check', methods=['POST'])
 def api_login():
     d = request.get_json(force=True, silent=True) or {}
-    # Accept "target" = "user:pass" per the example format.
     if 'target' in d and isinstance(d['target'], str) and ':' in d['target']:
         acc, pwd = d['target'].split(':', 1)
         d.setdefault('account', acc)
@@ -1712,7 +1715,6 @@ def api_proxy():
         print(f"  \033[91m* {err}\033[0m", flush=True)
         return jsonify({'ok': False, 'error': err}), 502
 
-# * PAGE ROUTES — SOLVER / MULTI / MONITOR unchanged *
 @app.route('/')
 def page_solver():
     html = SOLVER_HTML.replace('__PORT__', str(PORT))
