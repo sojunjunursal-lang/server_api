@@ -424,7 +424,7 @@ def cmd_check(m):
 
 @bot.message_handler(commands=['bulk'])
 def cmd_bulk(m):
-    set_state(m.chat.id, await='bulk_file')
+    set_state(m.chat.id, state='bulk_file')
     bot.reply_to(m, '📦 upload a <code>.txt</code> file of <code>user:pass</code> lines')
 
 
