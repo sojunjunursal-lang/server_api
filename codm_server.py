@@ -2,18 +2,20 @@
 # pip install fastapi "uvicorn[standard]" cloakbrowser==0.6.5 pydantic playwright
 # run: uvicorn codm_server:app --host 0.0.0.0 --port 8000 --workers 1
 #
-# Free cloakbrowser = 1 concurrent session. Keep POOL_SIZE=1 unless licensed.
+# Free cloakbrowser = 1 concurrent session → POOL_SIZE=1
 
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
+import math
 import os
+import random
 import re
 import time
 from contextlib import asynccontextmanager
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
@@ -22,12 +24,10 @@ from pydantic import BaseModel
 # ── Config ──────────────────────────────────────────────────────────────
 HOST          = os.getenv("HOST", "0.0.0.0")
 PORT          = int(os.getenv("PORT", "8000"))
-# free cloakbrowser allows 1 concurrent session — default 1
 POOL_SIZE     = int(os.getenv("POOL_SIZE", "1"))
-HEADLESS      = os.getenv("HEADLESS", "1") == "1"
-CHECK_TIMEOUT = int(os.getenv("CHECK_TIMEOUT", "75"))
+HEADLESS      = os.getenv("HEADLESS", "0") == "1"   # 0 = visible (Instabox desktop)
+CHECK_TIMEOUT = int(os.getenv("CHECK_TIMEOUT", "90"))
 CLOAK_LICENSE = os.getenv("CLOAKBROWSER_LICENSE_KEY") or None
-# suppress incomplete Windows-font warning on Linux
 os.environ.setdefault("CLOAKBROWSER_SUPPRESS_FONT_WARNING", "1")
 
 logging.basicConfig(
@@ -36,8 +36,8 @@ logging.basicConfig(
 )
 log = logging.getLogger("codm-server")
 
-# ── Browser backend: async only ─────────────────────────────────────────
-_BACKEND = None  # "cloak" | "playwright"
+# ── Browser backend ─────────────────────────────────────────────────────
+_BACKEND = None
 _launch_async = None
 
 try:
@@ -46,7 +46,7 @@ try:
     _BACKEND = "cloak"
     log.info("backend: cloakbrowser launch_async")
 except Exception as e_cloak:
-    log.warning("cloakbrowser launch_async unavailable (%s); trying playwright", e_cloak)
+    log.warning("cloakbrowser unavailable (%s); trying playwright", e_cloak)
     try:
         from playwright.async_api import async_playwright as _async_playwright
 
@@ -61,7 +61,6 @@ except Exception as e_cloak:
                     "--disable-gpu",
                 ],
             )
-            # attach playwright handle so we can stop it on close
             browser._pw = pw
             return browser
 
@@ -69,15 +68,11 @@ except Exception as e_cloak:
         _BACKEND = "playwright"
         log.info("backend: playwright async chromium")
     except Exception as e_pw:
-        raise SystemExit(
-            f"no browser backend available. cloak={e_cloak} playwright={e_pw}"
-        ) from e_pw
+        raise SystemExit(f"no browser backend: cloak={e_cloak} pw={e_pw}") from e_pw
 
 
 # ── Browser pool ────────────────────────────────────────────────────────
 class BrowserPool:
-    """N concurrent browser contexts. Free cloakbrowser → size must be 1."""
-
     def __init__(self, size: int):
         self.size = max(1, size)
         self._queue: asyncio.Queue = asyncio.Queue()
@@ -92,9 +87,7 @@ class BrowserPool:
             log.info("  [%s/%s] ready", i + 1, self.size)
 
     async def _launch_one(self, idx: int) -> Any:
-        kwargs: Dict[str, Any] = {
-            "headless": HEADLESS,
-        }
+        kwargs: Dict[str, Any] = {"headless": HEADLESS}
         if _BACKEND == "cloak":
             kwargs["args"] = [
                 "--no-sandbox",
@@ -104,12 +97,10 @@ class BrowserPool:
             ]
             if CLOAK_LICENSE:
                 kwargs["license_key"] = CLOAK_LICENSE
-            # humanize if supported
             try:
                 return await _launch_async(**kwargs, humanize=True)
             except TypeError:
                 return await _launch_async(**kwargs)
-        # playwright path
         return await _launch_async(headless=HEADLESS)
 
     async def acquire(self) -> Any:
@@ -138,7 +129,7 @@ class BrowserPool:
         self._all.clear()
 
 
-# ── Check helpers ───────────────────────────────────────────────────────
+# ── Helpers ─────────────────────────────────────────────────────────────
 async def _maybe_await(x: Any) -> Any:
     if asyncio.iscoroutine(x):
         return await x
@@ -203,6 +194,229 @@ def _mask_phone(phone: str) -> str:
     return f"+{digits[:-6]}{'*' * 4}{digits[-2:]}"
 
 
+# ── Slider solver (from MLBB hostserver, generalized for Garena) ─────────
+_SLIDER_FIND_JS = r"""() => {
+  const sels = [
+    '#aliyunCaptcha-sliding-slider',
+    '#aliyunCaptcha-sliding-wrapper .slider',
+    '.nc_iconfont.btn_slide',
+    '.btn_slide',
+    '.slidetounlock',
+    '[class*="slider-btn"]',
+    '[class*="slide-btn"]',
+    '[class*="captcha"] [class*="slider"]',
+    '[class*="slide"] [class*="handler"]',
+    '[class*="slide"] [class*="button"]',
+    'div[role="slider"]',
+    '.geetest_slider_button',
+    '.geetest_btn',
+  ];
+  for (const sel of sels) {
+    const el = document.querySelector(sel);
+    if (!el) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width > 8 && r.height > 8) {
+      const wrap = el.closest('#aliyunCaptcha-sliding-wrapper')
+        || el.closest('[class*="slider"]')
+        || el.closest('[class*="captcha"]')
+        || el.parentElement;
+      const pr = wrap ? wrap.getBoundingClientRect() : r;
+      return {
+        x: r.x, y: r.y, w: r.width, h: r.height,
+        mt: Math.max(40, pr.width - r.width),
+        sel: sel
+      };
+    }
+  }
+  // text fallback: find node containing "Slide" then nearest drag handle
+  const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT);
+  let n;
+  while ((n = walk.nextNode())) {
+    const t = (n.textContent || '').trim();
+    if (/slide\s+(right|to)/i.test(t) && t.length < 80) {
+      const box = n.getBoundingClientRect();
+      // look for a child button-like element
+      const handle = n.querySelector('button, [class*="btn"], [class*="slider"], [class*="handler"]') || n;
+      const r = handle.getBoundingClientRect();
+      if (r.width > 5) {
+        return {
+          x: r.x, y: r.y, w: r.width, h: r.height,
+          mt: Math.max(40, box.width - r.width, 260),
+          sel: 'text:slide'
+        };
+      }
+    }
+  }
+  return null;
+}"""
+
+
+async def _dispatch_touch(cdp: Any, etype: str, x: float, y: float, keep: bool = False) -> None:
+    pts: List[Dict[str, Any]] = [] if keep else [{
+        "x": float(x), "y": float(y),
+        "radiusX": 6, "radiusY": 6, "force": 1, "id": 1,
+    }]
+    try:
+        await cdp.send("Input.dispatchTouchEvent", {"type": etype, "touchPoints": pts})
+    except Exception:
+        pass
+
+
+async def _human_drag(ctx: Any, page: Any, sx: float, sy: float, dist: float) -> bool:
+    """Touch CDP drag with mouse fallback — same curve as MLBB hostserver."""
+    R = lambda a, b: a + random.random() * (b - a)
+    pts: List[Dict[str, float]] = []
+    x = 0.0
+    acc_end = dist * R(0.28, 0.40)
+    for i in range(2 + int(random.random() * 2)):
+        x += R(3, 7) * (1 + i * 0.6)
+        if x > acc_end:
+            x = acc_end
+            break
+        pts.append({"x": x, "d": R(6, 12)})
+    nf = 4 + int(random.random() * 3)
+    rem = dist - x
+    for i in range(nf):
+        step = rem / max(1, (nf - i)) * R(0.8, 1.2)
+        if step < 4 or x + step >= dist - 1:
+            break
+        x += step
+        pts.append({"x": x, "d": R(2, 5)})
+    pts.append({"x": dist + R(1.5, 3), "d": R(6, 11)})
+    pts.append({"x": dist + R(-1, 1), "d": R(5, 9)})
+    pts.append({"x": dist, "d": R(3, 6)})
+
+    # try CDP touch first
+    try:
+        cdp = await ctx.new_cdp_session(page)
+        await _dispatch_touch(cdp, "touchStart", sx, sy)
+        await asyncio.sleep(R(8, 15) / 1000)
+        for p in pts:
+            prog = min(p["x"] / dist, 1.0) if dist > 0 else 0
+            wb = 2.6 * math.sin(math.pi * prog)
+            dy = wb * 0.3 if p["x"] >= dist else wb * R(0.55, 1.0)
+            await _dispatch_touch(cdp, "touchMove", sx + p["x"], sy + dy + R(-0.4, 0.4))
+            await asyncio.sleep(p["d"] / 1000)
+        await _dispatch_touch(cdp, "touchEnd", sx + dist, sy, keep=True)
+        return True
+    except Exception as e:
+        log.debug("cdp touch drag failed: %s — mouse fallback", e)
+
+    # mouse fallback
+    try:
+        await _maybe_await(page.mouse.move(sx, sy))
+        await _maybe_await(page.mouse.down())
+        await asyncio.sleep(R(8, 15) / 1000)
+        for p in pts:
+            prog = min(p["x"] / dist, 1.0) if dist > 0 else 0
+            wb = 2.6 * math.sin(math.pi * prog)
+            dy = wb * 0.3 if p["x"] >= dist else wb * R(0.55, 1.0)
+            await _maybe_await(page.mouse.move(sx + p["x"], sy + dy + R(-0.4, 0.4)))
+            await asyncio.sleep(p["d"] / 1000)
+        await _maybe_await(page.mouse.up())
+        return True
+    except Exception as e:
+        log.warning("mouse drag failed: %s", e)
+        return False
+
+
+async def _slider_still_visible(page: Any) -> bool:
+    try:
+        box = await page.evaluate(_SLIDER_FIND_JS)
+        return box is not None
+    except Exception:
+        return False
+
+
+async def _solve_slider(page: Any, ctx: Any, attempt: int = 0) -> Tuple[bool, str]:
+    """Detect + human-drag any slide captcha on the page."""
+    try:
+        box = await page.evaluate(_SLIDER_FIND_JS)
+    except Exception as e:
+        return False, f"eval_err:{e}"
+    if not box:
+        return True, "no_slider"
+
+    # wait until handle has real size
+    for _ in range(20):
+        try:
+            box = await page.evaluate(_SLIDER_FIND_JS)
+        except Exception:
+            box = None
+        if box and box.get("w", 0) > 10:
+            break
+        await asyncio.sleep(0.15)
+    if not box:
+        return False, "slider_not_ready"
+
+    dist = min(320.0, max(40.0, float(box.get("mt") or 280)))
+    # slight random undershoot then settle is already in path points
+    sx = float(box["x"]) + float(box["w"]) / 2
+    sy = float(box["y"]) + float(box["h"]) / 2
+    log.info("slider drag attempt=%s dist=%.0fpx sel=%s", attempt, dist, box.get("sel"))
+
+    verify_ok = {"value": False}
+
+    async def on_response(response: Any) -> None:
+        url = getattr(response, "url", "") or ""
+        if not any(k in url for k in ("verify", "slideVerify", "captcha", "_____tmd_____", "check")):
+            return
+        try:
+            text = await response.text()
+            if any(s in text for s in ('"VerifyResult":true', '"success":true', '"Success":true', '"code":0')):
+                verify_ok["value"] = True
+        except Exception:
+            pass
+
+    try:
+        page.on("response", on_response)
+    except Exception:
+        pass
+
+    dragged = await _human_drag(ctx, page, sx, sy, dist)
+    if not dragged:
+        try:
+            page.remove_listener("response", on_response)
+        except Exception:
+            pass
+        return False, "drag_failed"
+
+    # wait for hide / verify
+    for _ in range(50):
+        if verify_ok["value"]:
+            try:
+                page.remove_listener("response", on_response)
+            except Exception:
+                pass
+            return True, "verify_confirmed"
+        if not await _slider_still_visible(page):
+            await asyncio.sleep(0.3)
+            if not await _slider_still_visible(page):
+                try:
+                    page.remove_listener("response", on_response)
+                except Exception:
+                    pass
+                return True, "hidden"
+        await asyncio.sleep(0.1)
+
+    try:
+        page.remove_listener("response", on_response)
+    except Exception:
+        pass
+    return False, "slider_still_visible"
+
+
+async def _solve_slider_retries(page: Any, ctx: Any, max_tries: int = 3) -> Tuple[bool, str]:
+    last = "no_try"
+    for i in range(1, max_tries + 1):
+        ok, reason = await _solve_slider(page, ctx, attempt=i)
+        last = reason
+        if ok:
+            return True, reason
+        await asyncio.sleep(0.4)
+    return False, last
+
+
 # ── Main check routine ──────────────────────────────────────────────────
 async def do_check(browser: Any, account: str, password: str) -> Dict[str, Any]:
     result: Dict[str, Any] = {
@@ -212,19 +426,24 @@ async def do_check(browser: Any, account: str, password: str) -> Dict[str, Any]:
         "shell_balance": 0, "has_codm": False, "is_clean": False,
         "codm_uid": None, "codm_nickname": None, "codm_level": 0,
         "codm_region": None, "error": None, "elapsed_ms": 0,
+        "slider": None,
     }
     t0 = time.time()
     page = None
+    ctx = None
     try:
-        # cloakbrowser.launch_async / playwright: Browser or BrowserContext
         new_page = getattr(browser, "new_page", None)
         if new_page is None:
-            # Browser object → open a context first
-            ctx = await _maybe_await(browser.new_context())
+            ctx = await _maybe_await(browser.new_context(has_touch=True))
             page = await _maybe_await(ctx.new_page())
-            page._owner_ctx = ctx
         else:
-            page = await _maybe_await(browser.new_page())
+            # browser may already be a context
+            try:
+                page = await _maybe_await(browser.new_page())
+                ctx = browser
+            except Exception:
+                ctx = await _maybe_await(browser.new_context(has_touch=True))
+                page = await _maybe_await(ctx.new_page())
 
         await _maybe_await(page.set_default_timeout(30000))
         await _maybe_await(page.set_default_navigation_timeout(45000))
@@ -235,9 +454,14 @@ async def do_check(browser: Any, account: str, password: str) -> Dict[str, Any]:
             "?app_id=10100&redirect_uri=https%3A%2F%2Faccount.garena.com%2F&locale=en",
             wait_until="domcontentloaded",
         ))
-        await asyncio.sleep(1.5)
+        await asyncio.sleep(1.2)
 
-        # 2) account field
+        # pre-login slider sometimes
+        ok_s, reason_s = await _solve_slider_retries(page, ctx, 2)
+        if not ok_s and reason_s not in ("no_slider",):
+            result["slider"] = reason_s
+
+        # 2) account
         ok = await _fill_first(page, [
             'input[name="account"]', "#account", 'input[type="text"]',
         ], account)
@@ -245,8 +469,7 @@ async def do_check(browser: Any, account: str, password: str) -> Dict[str, Any]:
             result["error"] = "account field not found"
             return result
 
-        # 3) next
-        await asyncio.sleep(0.4)
+        await asyncio.sleep(0.35)
         clicked = await _click_first(page, [
             'button[type="submit"]', "button:has-text('Next')",
             'button:has-text("Continue")', ".btn-login",
@@ -254,52 +477,85 @@ async def do_check(browser: Any, account: str, password: str) -> Dict[str, Any]:
         if not clicked:
             await _maybe_await(page.press('input[name="account"], #account', "Enter"))
 
-        # 4) password field
+        # slider after account step
+        await asyncio.sleep(0.6)
+        ok_s, reason_s = await _solve_slider_retries(page, ctx, 3)
+        result["slider"] = reason_s
+        if not ok_s and reason_s not in ("no_slider",):
+            # continue anyway — password field may still appear
+            log.warning("slider after account: %s", reason_s)
+
+        # 3) password field
         try:
             await _maybe_await(page.wait_for_selector('input[type="password"]', timeout=15000))
         except Exception:
-            err = await _maybe_await(page.query_selector('.error, [class*="error"], [class*="alert"]'))
-            text = (await _maybe_await(err.inner_text())).strip() if err else ""
-            result["error"] = f"account rejected: {text[:120] or 'unknown'}"
-            return result
+            # maybe still blocked by slider
+            ok_s, reason_s = await _solve_slider_retries(page, ctx, 3)
+            result["slider"] = reason_s
+            try:
+                await _maybe_await(page.wait_for_selector('input[type="password"]', timeout=8000))
+            except Exception:
+                err = await _maybe_await(page.query_selector('.error, [class*="error"], [class*="alert"]'))
+                text = (await _maybe_await(err.inner_text())).strip() if err else ""
+                result["error"] = f"account rejected: {text[:120] or reason_s or 'unknown'}"
+                return result
 
-        # 5) password + submit
-        await asyncio.sleep(0.4)
+        await asyncio.sleep(0.35)
         await _fill_first(page, [
             'input[type="password"][name="password"]',
             'input[name="password"]', 'input[type="password"]',
         ], password)
-        await asyncio.sleep(0.3)
+        await asyncio.sleep(0.25)
         clicked = await _click_first(page, [
             'button[type="submit"]', "button:has-text('Log In')", "button:has-text('Login')",
         ])
         if not clicked:
             await _maybe_await(page.press('input[type="password"]', "Enter"))
 
-        # 6) wait for redirect
+        # post-login slider (common)
+        await asyncio.sleep(0.8)
+        ok_s, reason_s = await _solve_slider_retries(page, ctx, 3)
+        result["slider"] = reason_s
+        if not ok_s and reason_s not in ("no_slider", "hidden", "verify_confirmed"):
+            log.warning("slider after password: %s", reason_s)
+
+        # 4) wait for redirect to account.garena.com
         try:
             await _maybe_await(page.wait_for_url(
                 lambda u: "account.garena.com" in u and "sso.garena.com" not in u,
-                timeout=30000,
+                timeout=35000,
             ))
         except Exception:
-            two_fa = await _maybe_await(page.query_selector(
-                'input[name="otp"], input[name="code"], [class*="two-factor"], [class*="2fa"]'
-            ))
-            if two_fa:
-                result["error"] = "2FA required"
+            # one more slider attempt then recheck
+            ok_s, reason_s = await _solve_slider_retries(page, ctx, 2)
+            result["slider"] = reason_s
+            try:
+                await _maybe_await(page.wait_for_url(
+                    lambda u: "account.garena.com" in u and "sso.garena.com" not in u,
+                    timeout=20000,
+                ))
+            except Exception:
+                two_fa = await _maybe_await(page.query_selector(
+                    'input[name="otp"], input[name="code"], [class*="two-factor"], [class*="2fa"]'
+                ))
+                if two_fa:
+                    result["error"] = "2FA required"
+                    return result
+                err = await _maybe_await(page.query_selector('.error, [class*="error"], [class*="alert"]'))
+                if err:
+                    text = (await _maybe_await(err.inner_text())).strip()
+                    result["error"] = f"login failed: {text[:120]}"
+                    return result
+                # still on sso with slider?
+                if await _slider_still_visible(page):
+                    result["error"] = f"slider blocked: {reason_s}"
+                    return result
+                result["error"] = "login timeout"
                 return result
-            err = await _maybe_await(page.query_selector('.error, [class*="error"], [class*="alert"]'))
-            if err:
-                text = (await _maybe_await(err.inner_text())).strip()
-                result["error"] = f"login failed: {text[:120]}"
-                return result
-            result["error"] = "login timeout"
-            return result
 
-        await asyncio.sleep(1.8)
+        await asyncio.sleep(1.5)
 
-        # 7) account info
+        # 5) account info
         acc = await _fetch_json(page, "https://account.garena.com/api/account/get")
         if not isinstance(acc, dict) or "__error" in acc or "__status" in acc:
             result["error"] = "account api blocked"
@@ -321,7 +577,7 @@ async def do_check(browser: Any, account: str, password: str) -> Dict[str, Any]:
         except Exception:
             result["shell_balance"] = 0
 
-        # 8) game bindings
+        # 6) game bindings
         games = await _fetch_json(page, "https://account.garena.com/api/account/get_game_bind_list")
         game_list: List[Any] = []
         if isinstance(games, dict):
@@ -352,11 +608,10 @@ async def do_check(browser: Any, account: str, password: str) -> Dict[str, Any]:
                 break
         result["has_codm"] = has_codm
 
-        # 9) CODM enrich
         if has_codm:
             try:
                 await _maybe_await(page.goto("https://codm.garena.com/", wait_until="domcontentloaded"))
-                await asyncio.sleep(1.2)
+                await asyncio.sleep(1.0)
                 lvl_el = await _maybe_await(page.query_selector('[class*="level"], [data-testid*="level"]'))
                 nick_el = await _maybe_await(page.query_selector(
                     '[class*="nickname"], [class*="player-name"], [class*="ign"]'
@@ -371,7 +626,6 @@ async def do_check(browser: Any, account: str, password: str) -> Dict[str, Any]:
             except Exception:
                 pass
 
-        # 10) clean status
         security = await _fetch_json(page, "https://account.garena.com/api/account/get_security_status")
         if isinstance(security, dict) and "__error" not in security:
             banned = bool(security.get("is_banned") or security.get("banned"))
@@ -392,14 +646,9 @@ async def do_check(browser: Any, account: str, password: str) -> Dict[str, Any]:
         result["elapsed_ms"] = int((time.time() - t0) * 1000)
         if page is not None:
             try:
-                ctx = getattr(page, "_owner_ctx", None)
                 r = page.close()
                 if asyncio.iscoroutine(r):
                     await r
-                if ctx is not None:
-                    r = ctx.close()
-                    if asyncio.iscoroutine(r):
-                        await r
             except Exception:
                 pass
 
@@ -416,14 +665,14 @@ async def lifespan(app: FastAPI):
     pool = BrowserPool(POOL_SIZE)
     await pool.start()
     sem = asyncio.Semaphore(POOL_SIZE)
-    log.info("ready. backend=%s pool=%s", _BACKEND, POOL_SIZE)
+    log.info("ready. backend=%s pool=%s headless=%s", _BACKEND, POOL_SIZE, HEADLESS)
     yield
     log.info("shutting down…")
     if pool:
         await pool.stop()
 
 
-app = FastAPI(title="CODM Checker Server", version="1.2.0", lifespan=lifespan)
+app = FastAPI(title="CODM Checker Server", version="1.3.0", lifespan=lifespan)
 
 
 class CheckRequest(BaseModel):
@@ -438,6 +687,7 @@ async def health() -> Dict[str, Any]:
         "uptime_s": int(time.time() - started_at),
         "backend": _BACKEND,
         "pool_size": POOL_SIZE,
+        "headless": HEADLESS,
         "queue": pool._queue.qsize() if pool else 0,
     }
 
