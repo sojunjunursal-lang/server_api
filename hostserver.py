@@ -37,7 +37,7 @@ MONITOR_KEY = 'ABCD1234'
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # ─── HARDCODED PORT 5556 ───
-PORT = 5556
+PORT = 5555
 # ───────────────────────────
 
 CYCLE_EVERY = int(os.getenv("WAF_CYCLE_EVERY", "100"))
