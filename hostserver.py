@@ -6,6 +6,11 @@ HARDCODED PORT 5556.
 Optimized for residential proxies (increased timeouts, pool reduced to 3).
 Auto-exposes itself via Cloudflare Quick Tunnel (TryCloudflare).
 """
+from xvfbwrapper import Xvfb
+
+# Create and start a virtual display
+vdisplay = Xvfb(width=1280, height=1024, colordepth=24)
+vdisplay.start()
 import hashlib, json, sys, time, random, string, threading, uuid, os, re, tempfile, shutil, subprocess, gzip, queue, math, asyncio
 from collections import deque as _deque
 from urllib.parse import urlparse as _urlparse
