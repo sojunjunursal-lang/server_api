@@ -4,13 +4,7 @@
 hostserver.py — WAF Solver + login proxy
 HARDCODED PORT 5556.
 Optimized for residential proxies (increased timeouts, pool reduced to 3).
-Auto-exposes itself via Cloudflare Quick Tunnel (TryCloudflare).
 """
-from xvfbwrapper import Xvfb
-
-# Create and start a virtual display
-vdisplay = Xvfb(width=1280, height=1024, colordepth=24)
-vdisplay.start()
 import hashlib, json, sys, time, random, string, threading, uuid, os, re, tempfile, shutil, subprocess, gzip, queue, math, asyncio
 from collections import deque as _deque
 from urllib.parse import urlparse as _urlparse
@@ -43,92 +37,10 @@ MONITOR_KEY = 'ABCD1234'
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # ─── HARDCODED PORT 5556 ───
-PORT = 5556
+PORT = 5557
 # ───────────────────────────
 
-# ─── PUBLIC TUNNEL (Cloudflare Quick Tunnel) ───
-PUBLIC_URL_FILE = os.path.join(HERE, 'public_url.txt')
-_tunnel_proc = None
-_tunnel_url = None
-_tunnel_lock = threading.Lock()
-
-
-def _start_public_tunnel(port):
-    """
-    Start a Cloudflare Quick Tunnel (TryCloudflare) that exposes http://localhost:PORT
-    to a public https://<random>.trycloudflare.com URL.
-
-    Requires the `cloudflared` binary to be installed and on PATH.
-    Returns the public URL string, or None on failure.
-    """
-    global _tunnel_proc, _tunnel_url
-
-    with _tunnel_lock:
-        if _tunnel_url:
-            return _tunnel_url
-
-        cf = shutil.which("cloudflared") or shutil.which("cloudflared.exe")
-        if not cf:
-            print("  \033[91m* cloudflared binary not found on PATH.\033[0m", flush=True)
-            print("    Install it, then restart this script:", flush=True)
-            print("      Windows :  winget install --id Cloudflare.cloudflared", flush=True)
-            print("      macOS   :  brew install cloudflared", flush=True)
-            print("      Linux   :  https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/", flush=True)
-            print(f"    Manual alternative: cloudflared tunnel --url http://localhost:{port}", flush=True)
-            return None
-
-        print(f"  \033[96m* Starting Cloudflare Quick Tunnel → localhost:{port} ...\033[0m", flush=True)
-        try:
-            proc = subprocess.Popen(
-                [cf, "tunnel", "--url", f"http://localhost:{port}", "--no-autoupdate"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-                encoding="utf-8",
-                errors="replace",
-            )
-        except Exception as e:
-            print(f"  \033[91m* Failed to start cloudflared: {e}\033[0m", flush=True)
-            return None
-
-        _tunnel_proc = proc
-        ready = threading.Event()
-        url_holder = {"url": None}
-
-        def _reader():
-            pat = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
-            for line in proc.stdout:
-                if url_holder["url"]:
-                    continue
-                m = pat.search(line)
-                if m:
-                    url_holder["url"] = m.group(0)
-                    print(
-                        f"\n  \033[92m* PUBLIC URL: {m.group(0)}\033[0m\n",
-                        flush=True,
-                    )
-                    try:
-                        with open(PUBLIC_URL_FILE, "w", encoding="utf-8") as f:
-                            f.write(m.group(0) + "\n")
-                    except Exception:
-                        pass
-                    ready.set()
-
-        threading.Thread(target=_reader, daemon=True, name="cf-tunnel-reader").start()
-
-        # Wait up to 25s for a URL
-        if not ready.wait(timeout=25):
-            print("  \033[93m* cloudflared started but no URL yet.\033[0m", flush=True)
-            print("    If it never appears, run manually in another terminal:", flush=True)
-            print(f"      cloudflared tunnel --url http://localhost:{port}", flush=True)
-            return None
-
-        _tunnel_url = url_holder["url"]
-        return _tunnel_url
-# ───────────────────────────────────────────────
-
-CYCLE_EVERY = int(os.getenv("WAF_CYCLE_EVERY", "100"))
+CYCLE_EVERY = int(os.getenv("WAF_CYCLE_EVERY", "30"))
 _cycle_count = 0
 _cycle_lock = threading.Lock()
 
@@ -151,18 +63,50 @@ def _reset_cycle():
 #  PROXY HELPERS
 # ══════════════════════════════════════════════════════════════════════════
 def _normalize_proxy(proxy_str):
+    """Accept host:port:user:pass | user:pass@host:port | http://... | first token only."""
     if not proxy_str:
         return None
     p = str(proxy_str).strip()
     if not p:
         return None
-    if p.startswith(('http://', 'https://', 'socks5://', 'socks4://')):
-        return p
-    parts = p.split(':')
-    if len(parts) == 4:
-        host, port, user, pw = parts
+    # drop junk after space/comma/pipe (double-proxy paste)
+    for sep in (" ", "\t", ",", "|", ";"):
+        if sep in p:
+            p = p.split(sep)[0].strip()
+    if not p:
+        return None
+    lower = p.lower()
+    # strip scheme for re-parse
+    for pre in ("http://", "https://", "socks5://", "socks4://"):
+        if lower.startswith(pre):
+            p = p[len(pre):]
+            lower = p.lower()
+            break
+    # user:pass@host:port
+    if "@" in p:
+        try:
+            creds, hostport = p.rsplit("@", 1)
+            if ":" not in hostport:
+                return None
+            host, port = hostport.rsplit(":", 1)
+            if not port.isdigit():
+                return None
+            user, pw = creds.split(":", 1) if ":" in creds else (creds, "")
+            return f"http://{user}:{pw}@{host}:{port}"
+        except Exception:
+            return None
+    parts = p.split(":")
+    # host:port:user:pass
+    if len(parts) >= 4:
+        host, port, user = parts[0], parts[1], parts[2]
+        pw = ":".join(parts[3:])  # password may contain ':'
+        if not port.isdigit():
+            return None
         return f"http://{user}:{pw}@{host}:{port}"
-    return "http://" + p
+    # host:port
+    if len(parts) == 2 and parts[1].isdigit():
+        return f"http://{parts[0]}:{parts[1]}"
+    return None
 
 def _parse_proxy_for_browser(proxy_str):
     url = _normalize_proxy(proxy_str)
@@ -172,12 +116,12 @@ def _parse_proxy_for_browser(proxy_str):
         u = _urlparse(url)
         if not u.hostname or not u.port:
             return None
-        scheme = u.scheme if u.scheme in ('http', 'https', 'socks5', 'socks4') else 'http'
-        cfg = {'server': f"{scheme}://{u.hostname}:{u.port}"}
-        if u.username:
-            cfg['username'] = u.username
-        if u.password:
-            cfg['password'] = u.password
+        scheme = u.scheme if u.scheme in ("http", "https", "socks5", "socks4") else "http"
+        cfg = {"server": f"{scheme}://{u.hostname}:{u.port}"}
+        if u.username is not None:
+            cfg["username"] = u.username
+        if u.password is not None:
+            cfg["password"] = u.password
         return cfg
     except Exception:
         return None
@@ -186,7 +130,7 @@ def _make_proxy_dict(proxy_str):
     url = _normalize_proxy(proxy_str)
     if not url:
         return None
-    return {'http': url, 'https': url}
+    return {"http": url, "https": url}
 
 # ══════════════════════════════════════════════════════════════════════════
 #  TOKEN SAVE / PROXIES / DEVICES
@@ -233,14 +177,21 @@ PROXIES = []
 def _load_proxies(path):
     global PROXIES
     try:
-        with open(path, 'r') as f:
-            raw = [line.strip() for line in f if line.strip()]
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            raw = [line.strip() for line in f if line.strip() and not line.strip().startswith("#")]
         seen = set()
-        for p in raw:
-            if p not in seen:
-                seen.add(p)
-                PROXIES.append(f"http://{p}")
-        print(f"  \033[93m* Loaded {len(PROXIES)} unique proxies from {path}\033[0m", flush=True)
+        PROXIES = []
+        bad = 0
+        for line in raw:
+            # store RAW line; normalize at use-time
+            n = _normalize_proxy(line)
+            if not n:
+                bad += 1
+                continue
+            if n not in seen:
+                seen.add(n)
+                PROXIES.append(n)
+        print(f"  \033[93m* Loaded {len(PROXIES)} proxies from {path} (skipped {bad} bad lines)\033[0m", flush=True)
     except FileNotFoundError:
         print(f"  \033[91m* Proxy file not found: {path}\033[0m", flush=True)
 
@@ -248,7 +199,21 @@ def _get_proxy():
     if not PROXIES:
         return None
     p = random.choice(PROXIES)
-    return {'http': p, 'https': p}
+    # already normalized to http://user:pass@host:port
+    return {"http": p, "https": p}
+
+def _pick_working_proxy_raw(exclude=None):
+    """Return a normalized proxy URL string for browser/login."""
+    if not PROXIES:
+        return None
+    pool = list(PROXIES)
+    random.shuffle(pool)
+    for p in pool:
+        if exclude and p == exclude:
+            continue
+        if _parse_proxy_for_browser(p):
+            return p
+    return pool[0] if pool else None
 
 DEVICES = [
     {'model':'SM-A055F','build':'AP3A.240905.015.A2','ver':'15','imp':'chrome','cv':'131.0.6778.200','brand':'"Chromium";v="131","Not_A Brand";v="24"'},
@@ -491,8 +456,8 @@ WAF_FETCH_URL       = 'https://accountmtapi.mobilelegends.com/'
 WARM_SIZE           = int(os.environ.get('WAF_WARM_PAGES', '3'))
 WARM_REBUILD_USE    = int(os.environ.get('WAF_WARM_REBUILD', '15'))
 POLL_INTERVAL_S     = float(os.environ.get('WAF_POLL_INTERVAL', '0.1'))
-WAF_FETCH_TIMEOUT_S = int(os.environ.get('WAF_SOLVE_TIMEOUT', '90'))
-FETCH_TIMEOUT_MS    = int(os.environ.get('WAF_FETCH_TIMEOUT_MS', '60000'))
+WAF_FETCH_TIMEOUT_S = int(os.environ.get('WAF_SOLVE_TIMEOUT', '90')) # Increased to 90s
+FETCH_TIMEOUT_MS    = int(os.environ.get('WAF_FETCH_TIMEOUT_MS', '60000')) # Increased to 60s
 _DEBUG = os.environ.get('WAF_DEBUG', '1') != '0'
 def dbg(m):
     if _DEBUG: print(f"  DBG {m}", flush=True)
@@ -542,9 +507,9 @@ def _return_pool_browser(browser, is_broken=False):
 async def _make_warm_page(browser, wid=0):
     ctx = await browser.new_context(has_touch=True)
     page = await ctx.new_page()
-    page.set_default_timeout(60000)
+    page.set_default_timeout(60000) # Increased to 60s
     try:
-        await page.goto(LOGIN_PAGE, wait_until="domcontentloaded", timeout=60000)
+        await page.goto(LOGIN_PAGE, wait_until="domcontentloaded", timeout=60000) # Increased to 60s
     except Exception as e:
         dbg(f"w{wid} goto failed: {str(e)[:120]}")
     try:
@@ -991,11 +956,24 @@ async def _async_browser_login(account, password, user_proxy=None):
     uses = 0
     fresh_ctx = False
     is_broken = False
+    proxy_cfg = None
 
     if user_proxy:
         proxy_cfg = _parse_proxy_for_browser(user_proxy)
         if not proxy_cfg:
-            return None, {}, f"bad_proxy:{str(user_proxy)[:60]}", sid
+            # try normalize / alternate from pool
+            alt = _normalize_proxy(user_proxy)
+            proxy_cfg = _parse_proxy_for_browser(alt) if alt else None
+        if not proxy_cfg:
+            alt2 = _pick_working_proxy_raw()
+            proxy_cfg = _parse_proxy_for_browser(alt2) if alt2 else None
+            if proxy_cfg:
+                user_proxy = alt2
+                print(f"  \033[93m* bad client proxy, swapped pool proxy {proxy_cfg.get('server')}\033[0m", flush=True)
+        if not proxy_cfg:
+            print(f"  \033[93m* proxy unusable, continuing DIRECT (no proxy)\033[0m", flush=True)
+            user_proxy = None
+    if user_proxy and proxy_cfg:
         try:
             browser = await _get_pool_browser()
             ctx = await browser.new_context(has_touch=True, proxy=proxy_cfg)
@@ -1007,16 +985,34 @@ async def _async_browser_login(account, password, user_proxy=None):
                 dbg(f"proxy ctx goto failed: {str(e)[:120]}")
                 try: await ctx.close()
                 except Exception: pass
-                is_broken = True
-                return None, {}, f"proxy_dead_or_timeout", sid
-            fresh_ctx = True
-            print(f"  \033[95m* LOGIN proxy ctx ready ({proxy_cfg.get('server')})\033[0m", flush=True)
+                print(f"  \033[93m* proxy dead/timeout, falling back DIRECT\033[0m", flush=True)
+                user_proxy = None
+                proxy_cfg = None
+                try:
+                    await _init_warm_pool()
+                    ctx, page, wid, uses = await _acquire_warm()
+                    fresh_ctx = False
+                except Exception as e2:
+                    return None, {}, f"proxy_dead_and_direct_fail:{e2}", sid
+            else:
+                fresh_ctx = True
+                print(f"  \033[95m* LOGIN proxy ctx ready ({proxy_cfg.get('server')})\033[0m", flush=True)
         except TypeError as e:
-            is_broken = True
-            return None, {}, f"proxy_ctx_unsupported:{str(e)[:120]}", sid
+            print(f"  \033[93m* proxy_ctx_unsupported, DIRECT: {e}\033[0m", flush=True)
+            user_proxy = None
+            try:
+                await _init_warm_pool()
+                ctx, page, wid, uses = await _acquire_warm()
+            except Exception as e2:
+                return None, {}, f"proxy_ctx_unsupported:{e2}", sid
         except Exception as e:
-            is_broken = True
-            return None, {}, f"proxy_ctx:{type(e).__name__}:{str(e)[:120]}", sid
+            print(f"  \033[93m* proxy_ctx fail, DIRECT: {type(e).__name__}:{e}\033[0m", flush=True)
+            user_proxy = None
+            try:
+                await _init_warm_pool()
+                ctx, page, wid, uses = await _acquire_warm()
+            except Exception as e2:
+                return None, {}, f"proxy_ctx:{type(e).__name__}:{e2}", sid
     else:
         print(f"  \033[93m* [login] No proxy, using direct\033[0m", flush=True)
         try:
@@ -1128,7 +1124,7 @@ def _browser_login(account, password, user_proxy=None):
     fut  = asyncio.run_coroutine_threadsafe(
         _async_browser_login(account, password, user_proxy), loop)
     try:
-        return fut.result(timeout=WAF_FETCH_TIMEOUT_S + 90)
+        return fut.result(timeout=WAF_FETCH_TIMEOUT_S + 90) # Increased wait for residential
     except Exception as e:
         return None, {}, f"timeout_or_error:{e}", None
 
@@ -1691,7 +1687,6 @@ def api_status():
         'cycle_every': CYCLE_EVERY,
         'cycle_count': _cycle_count,
         'port': PORT,
-        'public_url': _tunnel_url,
         'browser_available': _HAS_BROWSER,
         'warm_size': WARM_SIZE,
     }
@@ -1773,11 +1768,11 @@ def api_proxy():
     proxy_short = proxy['https'].split('@')[-1] if proxy else 'direct'
     try:
         if method == 'GET':
-            r = sess.get(url, headers=req_headers, timeout=15)
+            r = sess.get(url, headers=req_headers, timeout=15) # Increased
         else:
             ct = hdrs.get('Content-Type') or hdrs.get('content-type') or 'application/json'
             req_headers['Content-Type'] = ct
-            r = sess.post(url, headers=req_headers, data=body, timeout=15)
+            r = sess.post(url, headers=req_headers, data=body, timeout=15) # Increased
         is_captcha = 'captcha-open' in (url or '')
         if is_captcha:
             snip = (r.text or '')[:200].replace('\n', ' ').replace('\r', '')
@@ -2076,15 +2071,4 @@ setInterval(poll,2000);poll();
 if __name__ == '__main__':
     print(f"  \033[92m* Host server up on port {PORT}\033[0m", flush=True)
     print(f"  \033[96m* /api/login, /check and /api/check accept {{account,password,proxy}} or {{target,proxy}}\033[0m", flush=True)
-
-    # Start the Cloudflare Quick Tunnel BEFORE Flask so the URL is known immediately.
-    public_url = _start_public_tunnel(PORT)
-    if public_url:
-        print(f"  \033[92m* PUBLIC URL READY: {public_url}\033[0m", flush=True)
-        print(f"  \033[92m* Public API: {public_url}/api/login\033[0m", flush=True)
-        print(f"  \033[92m* Public dashboard: {public_url}/multi?n=4\033[0m", flush=True)
-        print(f"  \033[92m* Public monitor: {public_url}/monitor?key={MONITOR_KEY}\033[0m", flush=True)
-    else:
-        print(f"  \033[93m* Running WITHOUT a public URL (localhost:{PORT} only)\033[0m", flush=True)
-
     app.run(host='0.0.0.0', port=PORT, threaded=True)
