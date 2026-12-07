@@ -1,6 +1,4 @@
-cd ~/server_api
 
-cat > run_5556.sh <<'EOF'
 #!/usr/bin/env bash
 # run_5556.sh — Cloudflare Quick Tunnel + Gunicorn (per-worker Xvfb)
 # 4 workers × 4 browsers = 16 concurrent checks
