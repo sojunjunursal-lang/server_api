@@ -2,7 +2,7 @@
 # author: Tyraaah
 """
 hostserver.py — WAF Solver + login proxy
-HARDCODED PORT 5556.
+HARDCODED PORT 5557.
 Optimized for residential proxies (increased timeouts, pool reduced to 3).
 """
 import asyncio
@@ -37,9 +37,14 @@ LOGIN_PAGE = 'https://mtacc.mobilelegends.com/v3.0/inapp/loginbyemail'
 MONITOR_KEY = 'ABCD1234'
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-# ─── HARDCODED PORT 5556 ───
+# ─── HARDCODED PORT 5557 ───
 PORT = 5557
 # ───────────────────────────
+
+# ─── CONCURRENCY LIMIT (Fixes TargetClosedError) ───
+MAX_CONCURRENT_PROXY_BROWSERS = int(os.environ.get("MAX_PROXY_BROWSERS", "5"))
+_PROXY_SEMAPHORE = None
+# ───────────────────────────────────────────────────
 
 # ─── PUBLIC TUNNEL (Cloudflare Quick Tunnel) ───
 PUBLIC_URL_FILE = os.path.join(HERE, 'public_url_5557.txt')
@@ -47,17 +52,8 @@ _tunnel_proc = None
 _tunnel_url = None
 _tunnel_lock = threading.Lock()
 
-
 def _start_public_tunnel(port):
-    """
-    Start a Cloudflare Quick Tunnel (TryCloudflare) that exposes http://localhost:PORT
-    to a public https://<random>.trycloudflare.com URL.
-
-    Requires the `cloudflared` binary to be installed and on PATH.
-    Returns the public URL string, or None on failure.
-    """
     global _tunnel_proc, _tunnel_url
-
     with _tunnel_lock:
         if _tunnel_url:
             return _tunnel_url
@@ -65,11 +61,6 @@ def _start_public_tunnel(port):
         cf = shutil.which("cloudflared") or shutil.which("cloudflared.exe")
         if not cf:
             print("  \033[91m* cloudflared binary not found on PATH.\033[0m", flush=True)
-            print("    Install it, then restart this script:", flush=True)
-            print("      Windows :  winget install --id Cloudflare.cloudflared", flush=True)
-            print("      macOS   :  brew install cloudflared", flush=True)
-            print("      Linux   :  https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/", flush=True)
-            print(f"    Manual alternative: cloudflared tunnel --url http://localhost:{port}", flush=True)
             return None
 
         print(f"  \033[96m* Starting Cloudflare Quick Tunnel → localhost:{port} ...\033[0m", flush=True)
@@ -99,10 +90,7 @@ def _start_public_tunnel(port):
                 m = pat.search(line)
                 if m:
                     url_holder["url"] = m.group(0)
-                    print(
-                        f"\n  \033[92m* PUBLIC URL: {m.group(0)}\033[0m\n",
-                        flush=True,
-                    )
+                    print(f"\n  \033[92m* PUBLIC URL: {m.group(0)}\033[0m\n", flush=True)
                     try:
                         with open(PUBLIC_URL_FILE, "w", encoding="utf-8") as f:
                             f.write(m.group(0) + "\n")
@@ -112,16 +100,12 @@ def _start_public_tunnel(port):
 
         threading.Thread(target=_reader, daemon=True, name="cf-tunnel-reader").start()
 
-        # Wait up to 25s for a URL
         if not ready.wait(timeout=25):
             print("  \033[93m* cloudflared started but no URL yet.\033[0m", flush=True)
-            print("    If it never appears, run manually in another terminal:", flush=True)
-            print(f"      cloudflared tunnel --url http://localhost:{port}", flush=True)
             return None
 
         _tunnel_url = url_holder["url"]
         return _tunnel_url
-# ───────────────────────────────────────────────
 
 CYCLE_EVERY = int(os.getenv("WAF_CYCLE_EVERY", "100"))
 _cycle_count = 0
@@ -146,20 +130,7 @@ def _reset_cycle():
 #  PROXY HELPERS
 # ══════════════════════════════════════════════════════════════════════════
 
-
 def _split_proxy(proxy_str):
-    """
-    Parse any common residential/datacenter form into parts.
-    Returns dict: scheme, host, port, username, password (decoded) or None.
-    Supports:
-      user:pass@host:port
-      host:port:user:pass
-      user:pass:host:port
-      http(s)://user:pass@host:port
-      socks5://...
-      host:port
-    Password may contain +, @ (only last @ splits), etc.
-    """
     from urllib.parse import unquote
     if not proxy_str:
         return None
@@ -190,7 +161,6 @@ def _split_proxy(proxy_str):
             return None
         host, port = hostport.rsplit(":", 1)
         if not str(port).isdigit():
-            # oxylabs-style missing port → default 7777 for known hosts
             if "oxylabs" in hostport.lower() or "pr." in hostport.lower():
                 host, port = hostport, "7777"
             else:
@@ -202,11 +172,9 @@ def _split_proxy(proxy_str):
     else:
         parts = s.split(":")
         if len(parts) >= 4 and parts[1].isdigit():
-            # host:port:user:pass
             host, port, user = parts[0], parts[1], parts[2]
             pw = ":".join(parts[3:])
         elif len(parts) >= 4 and parts[-1].isdigit():
-            # user:pass:host:port  (pass may contain ':')
             port = parts[-1]
             host = parts[-2]
             user = parts[0]
@@ -228,9 +196,7 @@ def _split_proxy(proxy_str):
         "password": unquote(pw) if pw else "",
     }
 
-
 def _normalize_proxy(proxy_str):
-    """URL form for curl_cffi. Prefer raw password (+ kept) for residential auth."""
     from urllib.parse import quote
     parts = _split_proxy(proxy_str)
     if not parts:
@@ -239,15 +205,12 @@ def _normalize_proxy(proxy_str):
     host, port = parts["host"], parts["port"]
     user, pw = parts["username"], parts["password"]
     if user or pw:
-        # keep + and most specials; only encode truly reserved
         user_e = quote(user, safe="+-_.=%")
         pw_e = quote(pw, safe="+-_.=%")
         return f"{scheme}://{user_e}:{pw_e}@{host}:{port}"
     return f"{scheme}://{host}:{port}"
 
-
 def _parse_proxy_for_browser(proxy_str):
-    """Playwright/cloakbrowser proxy dict — username/password MUST be decoded raw."""
     parts = _split_proxy(proxy_str)
     if not parts:
         return None
@@ -259,13 +222,11 @@ def _parse_proxy_for_browser(proxy_str):
         cfg["password"] = parts["password"]
     return cfg
 
-
 def _make_proxy_dict(proxy_str):
     url = _normalize_proxy(proxy_str)
     if not url:
         return None
     return {"http": url, "https": url}
-
 
 # ══════════════════════════════════════════════════════════════════════════
 #  TOKEN SAVE / PROXIES / DEVICES
@@ -563,10 +524,8 @@ threading.Thread(target=_cleanup_expired_tokens, daemon=True).start()
 def _log(msg, ok=True):
     logs.append({'ts': datetime.now().strftime('%H:%M:%S'), 'msg': msg, 'ok': ok})
 
-
 # ══════════════════════════════════════════════════════════════════════════
-#  BROWSER POOL — 10 reusable cloakbrowser instances
-#  Reuse by default. On non-proxy browser death → close that slot → spawn 1.
+#  BROWSER POOL
 # ══════════════════════════════════════════════════════════════════════════
 WAF_FETCH_URL       = 'https://accountmtapi.mobilelegends.com/'
 WARM_SIZE           = int(os.environ.get('WAF_WARM_PAGES', '10'))
@@ -584,14 +543,13 @@ _warm_queue   = None
 _warm_init    = None
 _warm_browser = None
 
-_browser_pool      = []   # list of live browser objects
+_browser_pool      = []
 _browser_pool_lock = threading.Lock()
 MAX_POOL_BROWSERS  = int(os.environ.get('WAF_POOL_SIZE', '10'))
-_pool_spawn_lock   = asyncio.Lock() if False else None  # set after loop
+_pool_spawn_lock   = asyncio.Lock() if False else None
 _pool_ready_event  = threading.Event()
 _pool_stats = {"acq": 0, "reuse": 0, "spawn": 0, "kill": 0, "size": 0}
 
-# Errors that mean THIS browser is dead (not the user's proxy)
 _BROWSER_DEAD_MARKERS = (
     "targetclosed", "target closed", "browser has been closed",
     "context has been closed", "page has been closed",
@@ -600,7 +558,6 @@ _BROWSER_DEAD_MARKERS = (
     "execution context was destroyed", "frame was detached",
     "not opened", "browser_not_available",
 )
-# Errors that are proxy-side — do NOT kill the pool browser for these
 _PROXY_ERR_MARKERS = (
     "badproxy", "bad_proxy", "proxy_error", "proxyerror",
     "proxy_failed", "proxy_timeout", "proxy_dead", "proxydead",
@@ -617,13 +574,15 @@ def _is_browser_dead_error(msg):
     )
 
 def _ensure_waf_loop():
-    global _waf_loop
+    global _waf_loop, _PROXY_SEMAPHORE
     with threading.Lock():
         if _waf_loop is not None:
             return _waf_loop
         _waf_loop = asyncio.new_event_loop()
         def _run():
             asyncio.set_event_loop(_waf_loop)
+            global _PROXY_SEMAPHORE
+            _PROXY_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_PROXY_BROWSERS)
             _waf_loop_ready.set()
             _waf_loop.run_forever()
         threading.Thread(target=_run, daemon=True, name="waf-loop").start()
@@ -631,7 +590,6 @@ def _ensure_waf_loop():
         return _waf_loop
 
 async def _spawn_browser():
-    """Launch exactly one new cloakbrowser instance."""
     b = await launch_async(headless=False, humanize=True)
     _pool_stats["spawn"] += 1
     return b
@@ -644,7 +602,6 @@ async def _close_browser_safe(browser):
     _pool_stats["kill"] += 1
 
 async def _ensure_pool_size():
-    """Top up pool to MAX_POOL_BROWSERS. Call on loop."""
     while True:
         with _browser_pool_lock:
             need = MAX_POOL_BROWSERS - len(_browser_pool)
@@ -665,7 +622,6 @@ async def _ensure_pool_size():
             break
 
 async def _init_browser_pool():
-    """Prime 10 browsers once. Reuse forever; replace only dead ones."""
     print(f"  \033[96m* Priming browser pool ({MAX_POOL_BROWSERS}) ...\033[0m", flush=True)
     for i in range(MAX_POOL_BROWSERS):
         try:
@@ -688,23 +644,17 @@ def _start_pool_in_background():
     asyncio.run_coroutine_threadsafe(_boot(), loop)
 
 async def _get_pool_browser():
-    """Acquire a reusable browser. Never leave pool empty if spawn works."""
     _pool_stats["acq"] += 1
     with _browser_pool_lock:
         if _browser_pool:
             _pool_stats["reuse"] += 1
             return _browser_pool.pop()
-    # empty — spawn one
     try:
         return await _spawn_browser()
     except Exception as e:
         raise RuntimeError(f"pool_empty_spawn_failed:{e}")
 
 def _return_pool_browser(browser, is_broken=False, reason=""):
-    """
-    Return browser to pool, or destroy + schedule replacement if broken
-    (browser-level error only; proxy errors must pass is_broken=False).
-    """
     if browser is None:
         return
     if is_broken or _is_browser_dead_error(reason):
@@ -714,7 +664,6 @@ def _return_pool_browser(browser, is_broken=False, reason=""):
             asyncio.run_coroutine_threadsafe(_close_browser_safe(browser), loop)
         except Exception:
             pass
-        # respawn one in background to keep pool at target size
         try:
             loop = _ensure_waf_loop()
             async def _respawn():
@@ -728,7 +677,6 @@ def _return_pool_browser(browser, is_broken=False, reason=""):
             _browser_pool.append(browser)
             _pool_stats["size"] = len(_browser_pool)
             return
-    # over capacity
     try:
         loop = _ensure_waf_loop()
         asyncio.run_coroutine_threadsafe(_close_browser_safe(browser), loop)
@@ -768,7 +716,6 @@ async def _init_warm_pool():
     global _warm_queue, _warm_browser, _warm_init
     if _warm_queue is not None:
         return
-    # warm pages share ONE browser from the pool for contexts only if available
     try:
         _warm_browser = await _get_pool_browser()
     except Exception:
@@ -776,7 +723,7 @@ async def _init_warm_pool():
     _warm_queue = asyncio.Queue()
     _warm_init = asyncio.Event()
     async def _prime():
-        n = min(WARM_SIZE, 5)  # contexts, not extra chromes
+        n = min(WARM_SIZE, 5)
         for wid in range(n):
             try:
                 item = await _make_warm_page(_warm_browser, wid)
@@ -786,7 +733,6 @@ async def _init_warm_pool():
         _warm_init.set()
         print(f"  \033[92m* Warm contexts ready ({n}) on shared browser\033[0m", flush=True)
     asyncio.ensure_future(_prime())
-
 
 async def _acquire_warm():
     if _warm_queue is None:
@@ -1198,6 +1144,11 @@ async def _async_browser_login(account, password, user_proxy=None):
         proxy_cfg = _parse_proxy_for_browser(user_proxy)
         if not proxy_cfg:
             return None, {}, f"bad_proxy:{str(user_proxy)[:80]}", sid
+        
+        # ⚡ APPLY CONCURRENCY LIMIT TO PROXIED LOGINS
+        if _PROXY_SEMAPHORE:
+            await _PROXY_SEMAPHORE.acquire()
+            
         try:
             # Dedicated browser for proxied login (pool browsers are direct / no-proxy)
             try:
@@ -1234,7 +1185,10 @@ async def _async_browser_login(account, password, user_proxy=None):
             return None, {}, f"proxy_ctx_unsupported:{str(e)[:120]}", sid
         except Exception as e:
             is_broken = True
-            return None, {}, f"proxy_ctx:{type(e).__name__}:{str(e)[:120]}", sid
+            err_str = str(e)
+            if "TargetClosedError" in type(e).__name__ or "TargetClosedError" in err_str:
+                print(f"  \033[91m* LOGIN proxy limits reached (TargetClosedError). {MAX_CONCURRENT_PROXY_BROWSERS} concurrent. Queuing...\033[0m", flush=True)
+            return None, {}, f"proxy_ctx:{type(e).__name__}:{err_str[:120]}", sid
     else:
         print(f"  \033[93m* [login] No proxy, using direct\033[0m", flush=True)
         try:
@@ -1338,6 +1292,12 @@ async def _async_browser_login(account, password, user_proxy=None):
     finally:
         if browser:
             _return_pool_browser(browser, is_broken, reason='')
+        # ⚡ RELEASE SEMAPHORE
+        if user_proxy and _PROXY_SEMAPHORE:
+            try:
+                _PROXY_SEMAPHORE.release()
+            except Exception:
+                pass
 
 def _browser_login(account, password, user_proxy=None):
     if not _HAS_BROWSER:
@@ -1346,7 +1306,7 @@ def _browser_login(account, password, user_proxy=None):
     fut  = asyncio.run_coroutine_threadsafe(
         _async_browser_login(account, password, user_proxy), loop)
     try:
-        return fut.result(timeout=WAF_FETCH_TIMEOUT_S + 120) # Increased wait for residential
+        return fut.result(timeout=WAF_FETCH_TIMEOUT_S + 120)
     except Exception as e:
         return None, {}, f"timeout_or_error:{e}", None
 
@@ -1712,6 +1672,8 @@ def _try_login_once(account, password, kill_gen_snapshot, user_proxy=None):
     txt, cookies, err, sid = _browser_login(account, password, user_proxy)
     if err:
         print(f"  \033[93m* LOGIN [{pid}] {account[:20]} browser err: {err}\033[0m", flush=True)
+        if "TargetClosedError" in err:
+            time.sleep(2) # Wait for semaphore slots to free
         return ('retry', f'browser_{err}', None)
 
     layer = _classify(txt or "")
@@ -1913,6 +1875,7 @@ def api_status():
         'warm_size': WARM_SIZE,
         'browser_pool': dict(_pool_stats),
         'browser_pool_max': MAX_POOL_BROWSERS,
+        'proxy_limit': MAX_CONCURRENT_PROXY_BROWSERS,
     }
     resp = jsonify(payload)
     resp.headers['Cache-Control'] = 'no-store'
@@ -1957,8 +1920,6 @@ def api_monitor():
         'warm_size': WARM_SIZE,
     })
 
-
-
 @app.route('/api/proxy', methods=['POST'])
 def api_proxy():
     d = request.get_json(force=True)
@@ -1994,11 +1955,11 @@ def api_proxy():
     proxy_short = proxy['https'].split('@')[-1] if proxy else 'direct'
     try:
         if method == 'GET':
-            r = sess.get(url, headers=req_headers, timeout=15) # Increased
+            r = sess.get(url, headers=req_headers, timeout=15)
         else:
             ct = hdrs.get('Content-Type') or hdrs.get('content-type') or 'application/json'
             req_headers['Content-Type'] = ct
-            r = sess.post(url, headers=req_headers, data=body, timeout=15) # Increased
+            r = sess.post(url, headers=req_headers, data=body, timeout=15)
         is_captcha = 'captcha-open' in (url or '')
         if is_captcha:
             snip = (r.text or '')[:200].replace('\n', ' ').replace('\r', '')
@@ -2294,17 +2255,7 @@ async function poll(){try{
 setInterval(poll,2000);poll();
 </script></body></html>"""
 
-
-
-# ── PROXY TEST (forced registration) ──────────────────────────────────────
-
-
 def api_proxy_test():
-    """
-    POST {"proxy":"..."}
-    Test proxy by launching cloakbrowser with that proxy and loading MLBB.
-    curl CONNECT often returns 407 on residential; browser path matches real checks.
-    """
     if request.method == "OPTIONS":
         return jsonify({"ok": True}), 200
     if request.method == "GET":
@@ -2318,12 +2269,10 @@ def api_proxy_test():
     if not raw:
         return jsonify({"ok": False, "error": "missing_proxy"}), 400
 
-    # Build a few proxy strings (raw + normalized)
     candidates = []
     n1 = _normalize_proxy(raw)
     if n1:
         candidates.append(n1)
-    # keep + unencoded variant
     try:
         from urllib.parse import quote, unquote
         s = raw.strip()
@@ -2344,7 +2293,6 @@ def api_proxy_test():
     if raw not in candidates:
         candidates.append(raw if raw.startswith("http") else "http://" + raw)
 
-    # unique keep order
     seen = set()
     variants = []
     for c in candidates:
@@ -2352,21 +2300,21 @@ def api_proxy_test():
             seen.add(c)
             variants.append(c)
 
-    login_page = LOGIN_PAGE  # mtacc login
+    login_page = LOGIN_PAGE
     loop = _ensure_waf_loop()
     last_err = "no_attempt"
 
     async def _try_one(proxy_url):
+        if _PROXY_SEMAPHORE:
+            await _PROXY_SEMAPHORE.acquire()
         browser = None
         try:
             pcfg = _parse_proxy_for_browser(proxy_url)
             if not pcfg:
                 return False, "bad_proxy_parse"
-            # launch with proxy at browser level
             try:
                 browser = await launch_async(headless=True, humanize=True, proxy=pcfg)
             except TypeError:
-                # older cloakbrowser: proxy via context
                 browser = await launch_async(headless=True, humanize=True)
             if pcfg and browser is not None:
                 try:
@@ -2377,7 +2325,6 @@ def api_proxy_test():
                 ctx = await browser.new_context(has_touch=True)
             page = await ctx.new_page()
             page.set_default_timeout(120000)
-            # navigate — any non-proxy-error page means tunnel works
             resp = await page.goto(login_page, wait_until="domcontentloaded", timeout=120000)
             status = resp.status if resp else 0
             title = ""
@@ -2385,7 +2332,6 @@ def api_proxy_test():
                 title = await page.title()
             except Exception:
                 pass
-            # close
             try:
                 await ctx.close()
             except Exception:
@@ -2405,6 +2351,12 @@ def api_proxy_test():
             except Exception:
                 pass
             return False, msg
+        finally:
+            if _PROXY_SEMAPHORE:
+                try:
+                    _PROXY_SEMAPHORE.release()
+                except Exception:
+                    pass
 
     for px in variants:
         try:
@@ -2435,15 +2387,10 @@ def api_proxy_test():
 app.add_url_rule("/api/proxy_test", "api_proxy_test", api_proxy_test, methods=["GET", "POST", "OPTIONS"])
 app.add_url_rule("/proxy_test", "proxy_test_alias", api_proxy_test, methods=["GET", "POST", "OPTIONS"])
 app.add_url_rule("/api/proxy-test", "api_proxy_test_dash", api_proxy_test, methods=["GET", "POST", "OPTIONS"])
-# ──────────────────────────────────────────────────────────────────────────
-
-
-
 
 def _gunicorn_worker_boot():
     """Called once per Gunicorn worker after fork — start browser pool only."""
     try:
-        # Smaller pool per worker under gunicorn (4 workers x 3 = 12 browsers)
         global MAX_POOL_BROWSERS, WARM_SIZE
         if os.environ.get("GUNICORN") or os.environ.get("SERVER_SOFTWARE", "").startswith("gunicorn"):
             MAX_POOL_BROWSERS = int(os.environ.get("WAF_POOL_SIZE", "3"))
@@ -2455,7 +2402,6 @@ def _gunicorn_worker_boot():
         )
     except Exception as e:
         print(f"  * worker boot err: {e}", flush=True)
-
 
 if __name__ == '__main__':
     print(f"  \033[92m* Host server up on port {PORT}\033[0m", flush=True)
