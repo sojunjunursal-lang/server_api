@@ -4,6 +4,9 @@
 hostserver.py — WAF Solver (browser-backed warm-page pool) + login proxy
 Includes programmatic Gunicorn (gthread) boot and Cloudflare Tunnel.
 """
+import os
+# Tell Chromium where to find the libraries we just downloaded
+os.environ["LD_LIBRARY_PATH"] = os.path.expanduser("~/libs/usr/lib/x86_64-linux-gnu") + ":" + os.environ.get("LD_LIBRARY_PATH", "")
 
 import hashlib, json, sys, time, random, string, threading, uuid, os, re, tempfile, shutil, subprocess, gzip, queue, math, asyncio
 from collections import deque as _deque
