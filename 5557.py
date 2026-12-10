@@ -632,7 +632,7 @@ def _ensure_waf_loop():
 
 async def _spawn_browser():
     """Launch exactly one new cloakbrowser instance."""
-    b = await launch_async(headless=False, humanize=True)
+    b = await launch_async(headless=True, humanize=True)
     _pool_stats["spawn"] += 1
     return b
 
@@ -1201,9 +1201,9 @@ async def _async_browser_login(account, password, user_proxy=None):
         try:
             # Dedicated browser for proxied login (pool browsers are direct / no-proxy)
             try:
-                browser = await launch_async(headless=False, humanize=True, proxy=proxy_cfg)
+                browser = await launch_async(headless=True, humanize=True, proxy=proxy_cfg)
             except TypeError:
-                browser = await launch_async(headless=False, humanize=True)
+                browser = await launch_async(headless=True, humanize=True)
             try:
                 ctx = await browser.new_context(has_touch=True, proxy=proxy_cfg)
             except TypeError:
