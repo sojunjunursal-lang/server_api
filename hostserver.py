@@ -116,6 +116,23 @@ def _reset_cycle():
         _cycle_count = 0
         return old
 
+# ─── kill / cancel generation (stop in-flight logins on demand) ───
+# Used by _run_login / _try_login_once so a user-triggered kill can abort
+# pending attempts without tearing down the whole worker.
+_kill_gen = 0
+_kill_gen_lock = threading.Lock()
+
+def _current_kill_gen():
+    with _kill_gen_lock:
+        return _kill_gen
+
+def _bump_kill_gen():
+    """Bump generation so all in-flight logins see mismatch and exit."""
+    global _kill_gen
+    with _kill_gen_lock:
+        _kill_gen += 1
+        return _kill_gen
+
 # * token save *
 TOKEN_FILE = os.path.join(HERE, 'tokens.txt')
 _token_file_lock = threading.Lock()
@@ -831,6 +848,20 @@ def api_recv_token():
         total_ok += 1
     _save_token_url(d)
     return jsonify({'ok': True})
+
+@app.route('/api/kill', methods=['POST', 'GET'])
+def api_kill():
+    """Bump kill generation — aborts in-flight _run_login attempts."""
+    gen = _bump_kill_gen()
+    # also clear pending_logins so waiters exit faster
+    try:
+        with pending_logins_lock:
+            for pid, entry in list(pending_logins.items()):
+                entry['status'] = 'done'
+                entry['result'] = {'ok': False, 'error': 'killed_by_user', 'detail': 'user pressed kill/reset'}
+    except Exception:
+        pass
+    return jsonify({'ok': True, 'kill_gen': gen})
 
 @app.route('/api/status')
 def api_status():
