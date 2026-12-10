@@ -248,8 +248,8 @@ WAF_FETCH_URL = 'https://accountmtapi.mobilelegends.com/'
 WARM_SIZE = int(os.environ.get('WAF_WARM_PAGES', '3'))
 WARM_REBUILD_USE = int(os.environ.get('WAF_WARM_REBUILD', '15'))
 POLL_INTERVAL_S = float(os.environ.get('WAF_POLL_INTERVAL', '0.1'))
-WAF_FETCH_TIMEOUT_S = int(os.environ.get('WAF_SOLVE_TIMEOUT', '90'))
-FETCH_TIMEOUT_MS = int(os.environ.get('WAF_FETCH_TIMEOUT_MS', '60000'))
+WAF_FETCH_TIMEOUT_S = int(os.environ.get('WAF_SOLVE_TIMEOUT', '120'))
+FETCH_TIMEOUT_MS = int(os.environ.get('WAF_FETCH_TIMEOUT_MS', '90000'))
 _DEBUG = os.environ.get('WAF_DEBUG', '1') != '0'
 def dbg(m):
     if _DEBUG: print(f"  DBG {m}", flush=True)
@@ -283,9 +283,9 @@ async def _get_pool_browser():
 async def _make_warm_page(browser, wid=0):
     ctx = await browser.new_context(has_touch=True)
     page = await ctx.new_page()
-    page.set_default_timeout(60000)
+    page.set_default_timeout(90000)
     try:
-        await page.goto(LOGIN_PAGE, wait_until="domcontentloaded", timeout=60000)
+        await page.goto(LOGIN_PAGE, wait_until="domcontentloaded", timeout=90000)
     except Exception as e:
         dbg(f"w{wid} goto failed: {str(e)[:120]}")
     try:
@@ -333,7 +333,7 @@ async def _rearm(ctx, page, wid, uses):
             _warm_queue.put_nowait(await _make_warm_page(_warm_browser, wid))
             return
         await page.goto("about:blank", wait_until="commit", timeout=15000)
-        await page.goto(LOGIN_PAGE, wait_until="domcontentloaded", timeout=40000)
+        await page.goto(LOGIN_PAGE, wait_until="domcontentloaded", timeout=90000)
         try:
             has_slider = await page.evaluate("()=>!!document.getElementById('aliyunCaptcha-sliding-slider')")
             if has_slider:
@@ -699,6 +699,10 @@ def _try_login_once(account, password, kill_gen_snapshot, user_proxy=None):
 
     layer = _classify(txt or "")
     if layer == 'JSON': return ('json', txt, 200)
+    if layer == 'RATELIMIT':
+        return ('retry', 'browser_R1_RATELIMIT', None)
+    if layer in ('BLOCKED', 'BLOCKED403'):
+        return ('retry', f'browser_R1_{layer}', None)
     if layer == 'SLIDER' or 'AliyunCaptcha' in (txt or "") or 'sceneId' in (txt or ""):
         waf_html = _inject_base(txt)
     else: return ('retry', f'browser_R1_{layer}', None)
@@ -737,7 +741,7 @@ def _try_login_once(account, password, kill_gen_snapshot, user_proxy=None):
     return ('retry', 'captcha_timeout', None)
 
 def _run_login(account, password, user_proxy=None):
-    MAX_ATTEMPTS = 3
+    MAX_ATTEMPTS = 5
     last_reason = 'unknown'
     last_attempt = 0
     for attempt in range(1, MAX_ATTEMPTS + 1):
@@ -752,15 +756,34 @@ def _run_login(account, password, user_proxy=None):
             
         last_reason = payload
         if payload == 'killed_by_user': return {'ok': False, 'error': 'killed_by_user', 'detail': 'user pressed kill/reset'}
+
+        # map host-side rate / fetch / timeout into stable error codes the website understands
+        pl = str(payload or '').lower()
+        if 'ratelimit' in pl or 'rate limit' in pl or 'too many' in pl or 'browser_r1_ratelimit' in pl:
+            # backoff harder on rate limit, then continue
+            _wait = 4.0 * attempt
+        elif 'timeout' in pl or 'fetch' in pl or 'goto' in pl:
+            _wait = 3.0 * attempt
+        else:
+            _wait = 2.0 * attempt
             
         if attempt < MAX_ATTEMPTS:
-            _wait = 2.0 * attempt
             _t0 = time.time()
             while time.time() - _t0 < _wait:
                 if _current_kill_gen() != kill_snap: break
                 time.sleep(0.1)
 
-    return {'ok': False, 'error': 'all_attempts_failed', 'detail': last_reason, 'attempts_used': last_attempt}
+    # final structured error so website doesn't show generic "fetch_error"
+    pl = str(last_reason or '').lower()
+    if 'ratelimit' in pl or 'rate limit' in pl or 'too many' in pl:
+        err = 'rate_limit_upstream'
+    elif 'timeout' in pl or 'captcha_timeout' in pl:
+        err = 'timeout'
+    elif 'blocked' in pl:
+        err = 'waf'
+    else:
+        err = 'all_attempts_failed'
+    return {'ok': False, 'error': err, 'detail': last_reason, 'attempts_used': last_attempt}
 
 # ══════════════════════════════════════════════════════════════════════════
 #  FLASK ROUTES
