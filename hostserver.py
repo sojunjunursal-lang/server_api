@@ -2,7 +2,7 @@
 # author: Tyraaah
 """
 hostserver.py — MLBB WAF Solver + Proxy Login
-Strictly SINGLE-ATTEMPT. Bulletproof Xvfb & Library path handling.
+Strictly SINGLE-ATTEMPT. Forces clean Xvfb & Library path.
 """
 
 import hashlib, json, sys, time, random, string, threading, uuid, os, re, subprocess, queue, math, asyncio, shutil
@@ -13,26 +13,29 @@ for _stream in (sys.stdout, sys.stderr):
     try: _stream.reconfigure(encoding='utf-8', errors='backslashreplace')
     except Exception: pass
 
-# ─── NATIVE XVFB STARTUP (FIXED) ───
-# Set Chromium libs for Python/Chromium
-os.environ["LD_LIBRARY_PATH"] = os.path.expanduser("~/libs/usr/lib/x86_64-linux-gnu") + ":" + os.environ.get("LD_LIBRARY_PATH", "")
+# ─── FORCE CLEAN XVFB STARTUP ───
 XVFB_BIN = os.path.expanduser("~/xvfb/usr/bin/Xvfb")
+os.environ["DISPLAY"] = ":99"
 
-if not os.environ.get("DISPLAY"):
-    print("  * Starting native Xvfb on :99 ...", flush=True)
-    try:
-        # Create a clean env for Xvfb (remove LD_LIBRARY_PATH so it finds system libc6)
-        xvfb_env = os.environ.copy()
-        if "LD_LIBRARY_PATH" in xvfb_env:
-            del xvfb_env["LD_LIBRARY_PATH"]
-        
-        subprocess.Popen([XVFB_BIN, ":99", "-screen", "0", "1280x1024x24"], 
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=xvfb_env)
-        os.environ["DISPLAY"] = ":99"
-        time.sleep(1.5) # Give it a moment to bind
-        print("  \033[92m* Xvfb started successfully.\033[0m", flush=True)
-    except Exception as e:
-        print(f"  \033[91m* Failed to start Xvfb: {e}\033[0m", flush=True)
+# Kill any zombie Xvfb just in case
+subprocess.run(["pkill", "-f", "Xvfb :99"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+print("  * Starting fresh Xvfb on :99 ...", flush=True)
+try:
+    # Create a clean env for Xvfb (DO NOT pass LD_LIBRARY_PATH or it breaks libc6)
+    xvfb_env = os.environ.copy()
+    if "LD_LIBRARY_PATH" in xvfb_env:
+        del xvfb_env["LD_LIBRARY_PATH"]
+    
+    subprocess.Popen([XVFB_BIN, ":99", "-screen", "0", "1280x1024x24"], 
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=xvfb_env)
+    time.sleep(1.5) # Give it a moment to bind
+    print("  \033[92m* Xvfb started successfully.\033[0m", flush=True)
+except Exception as e:
+    print(f"  \033[91m* Failed to start Xvfb: {e}\033[0m", flush=True)
+
+# Now set the library path for Chromium (Xvfb is already running safely)
+os.environ["LD_LIBRARY_PATH"] = os.path.expanduser("~/libs/usr/lib/x86_64-linux-gnu") + ":" + os.environ.get("LD_LIBRARY_PATH", "")
 
 try:
     from curl_cffi.requests import Session
@@ -94,12 +97,8 @@ def _start_public_tunnel(port):
                     
         threading.Thread(target=_reader, daemon=True).start()
         
-        try:
-            ready.wait(timeout=40) # Increased timeout
-        except KeyboardInterrupt:
-            print("\n  * Tunnel startup cancelled.")
-            sys.exit(0)
-            
+        try: ready.wait(timeout=40) 
+        except KeyboardInterrupt: sys.exit(0)
         return _tunnel_url
 
 # ─── PROXY PARSING ───
