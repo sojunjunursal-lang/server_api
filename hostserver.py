@@ -614,6 +614,7 @@ async def _async_browser_login(account, password, user_proxy=None):
         proxy_cfg = _parse_proxy_for_browser(user_proxy)
         if not proxy_cfg: return None, {}, f"bad_proxy:{str(user_proxy)[:60]}", sid
         try:
+            print(f"  [browser] WITH_PROXY context {proxy_cfg.get('server')}", flush=True)
             browser = await _get_pool_browser()
             ctx = await browser.new_context(has_touch=True, proxy=proxy_cfg)
             page = await ctx.new_page()
@@ -630,6 +631,7 @@ async def _async_browser_login(account, password, user_proxy=None):
             return None, {}, f"proxy_ctx:{type(e).__name__}:{str(e)[:120]}", sid
     else:
         try:
+            print("  [browser] DIRECT warm-pool (no user proxy)", flush=True)
             await _get_pool_browser()
             await _init_warm_pool()
             ctx, page, wid, uses = await _acquire_warm()
@@ -882,36 +884,56 @@ def health(): return jsonify({"status": "ok"})
 @app.route('/api/check', methods=['POST'])
 def api_login():
     """
-    Flow:
-      website → POST {account, password, proxy?} → this host
-      if proxy set  → all ML traffic (browser WAF + curl session) via that proxy
-      if proxy empty → direct / server default pool (no user proxy)
-      result JSON → back to website
+    Website → host:
+      { account, password, proxy? }
+    if proxy present → ALL ML traffic uses that proxy
+    if proxy empty  → direct
     """
     d = request.get_json(force=True, silent=True) or {}
     if 'target' in d and ':' in str(d.get('target', '')):
         d.setdefault('account', d['target'].split(':', 1)[0])
         d.setdefault('password', d['target'].split(':', 1)[1])
     if not d.get('account') or not d.get('password'):
+        print("  [api/login] missing_params", flush=True)
         return jsonify({'ok': False, 'error': 'missing_params'}), 400
-    raw_proxy = (d.get('proxy') or '').strip() or None
-    # optional force flags from website
+
+    raw_proxy = (d.get('proxy') or d.get('proxies') or '').strip() or None
     if d.get('no_proxy') in (True, 1, '1', 'true', 'True'):
         raw_proxy = None
+
+    if raw_proxy:
+        norm = _normalize_proxy(raw_proxy)
+        show = ''
+        try:
+            if norm and '@' in norm:
+                show = norm.split('@', 1)[-1]
+            else:
+                show = (norm or raw_proxy)[:60]
+        except Exception:
+            show = 'set'
+        print(f"  [api/login] WITH_PROXY → {d.get('account')} via {show}", flush=True)
+        if not norm:
+            print(f"  [api/login] BAD_PROXY format: {str(raw_proxy)[:80]}", flush=True)
+            return jsonify({'ok': False, 'error': 'bad_proxy', 'detail': 'cannot parse proxy string'}), 400
+    else:
+        print(f"  [api/login] DIRECT (without_proxy) → {d.get('account')}", flush=True)
+
     result = _run_login(d['account'], d['password'], raw_proxy)
     if isinstance(result, dict):
         result['proxy_mode'] = 'proxy' if raw_proxy else 'direct'
         if raw_proxy:
-            # never echo full credentials — host:port only for debug
             try:
                 u = _normalize_proxy(raw_proxy) or ''
-                if '@' in u:
-                    result['proxy_used'] = u.split('@', 1)[-1]
-                else:
-                    result['proxy_used'] = u.replace('http://', '')[:80]
+                result['proxy_used'] = u.split('@', 1)[-1] if '@' in u else u.replace('http://', '')[:80]
             except Exception:
                 result['proxy_used'] = 'set'
+        print(
+            f"  [api/login] done mode={result.get('proxy_mode')} ok={result.get('ok')} "
+            f"err={result.get('error') or result.get('detail') or '-'} acc={d.get('account')}",
+            flush=True,
+        )
     return jsonify(result)
+
 
 @app.route('/api/token', methods=['POST'])
 def api_recv_token():
