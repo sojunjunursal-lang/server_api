@@ -1063,20 +1063,26 @@ def ensure_pool_started():
 ensure_pool_started()
 
 if __name__ == '__main__':
-    import socket
-    from multiprocessing import Process
+    print(f"  \033[92m* hostserver PLAIN (no gunicorn) port {PORT}\033[0m", flush=True)
 
-    print(f"  \033[92m* hostserver PLAIN (no gunicorn) port {PORT}\033[0m")
+    # kill leftover bind on PORT if any (stale worker)
+    try:
+        import subprocess
+        subprocess.run(
+            f"fuser -k {PORT}/tcp 2>/dev/null || true",
+            shell=True, timeout=5,
+        )
+        time.sleep(0.4)
+    except Exception:
+        pass
 
     _start_public_tunnel(PORT)
     ensure_pool_started()
 
-    def _serve():
-        try:
-            ensure_pool_started()
-        except Exception as e:
-            print(f"  * pool: {e}", flush=True)
-        # 0.0.0.0 so tunnel + local health work; threaded = many concurrent checks
+    # ONE process only — threaded handles concurrent checks.
+    # (2 processes on same port caused "Address already in use")
+    print(f"  \033[92m* 1 worker, threaded, 0.0.0.0:{PORT}\033[0m", flush=True)
+    try:
         app.run(
             host="0.0.0.0",
             port=PORT,
@@ -1085,41 +1091,7 @@ if __name__ == '__main__':
             use_reloader=False,
             debug=False,
         )
-
-    n = max(1, int(os.environ.get("HOST_WORKERS", "2")))
-    if n == 1:
-        print(f"  \033[92m* 1 worker threaded on 0.0.0.0:{PORT}\033[0m", flush=True)
-        _serve()
-    else:
-        # Linux SO_REUSEPORT: multiple processes accept on same port
-        def _serve_reuse(wid):
-            try:
-                ensure_pool_started()
-            except Exception as e:
-                print(f"  * worker{wid} pool: {e}", flush=True)
-            try:
-                from werkzeug.serving import make_server
-                server = make_server("0.0.0.0", PORT, app, threaded=True, processes=1)
-                try:
-                    server.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-                except Exception:
-                    pass
-                print(f"  \033[92m* worker-{wid} REUSEPORT :{PORT} threaded\033[0m", flush=True)
-                server.serve_forever()
-            except Exception as e:
-                print(f"  \033[93m* worker-{wid} fallback app.run: {e}\033[0m", flush=True)
-                app.run(host="0.0.0.0", port=PORT, threaded=True, use_reloader=False)
-
-        procs = []
-        for i in range(n):
-            p = Process(target=_serve_reuse, args=(i + 1,), daemon=False)
-            p.start()
-            procs.append(p)
-            print(f"  \033[92m* started worker pid={p.pid}\033[0m", flush=True)
-        try:
-            for p in procs:
-                p.join()
-        except KeyboardInterrupt:
-            for p in procs:
-                p.terminate()
-            print("  * stopped", flush=True)
+    except OSError as e:
+        print(f"  \033[91m* bind failed: {e}\033[0m", flush=True)
+        print(f"  \033[93m* run: fuser -k {PORT}/tcp   then start again\033[0m", flush=True)
+        raise
