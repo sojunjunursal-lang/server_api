@@ -34,7 +34,7 @@ def _ei(key, default):
 
 LOGIN_HOST     = os.environ.get("MLBB_LOGIN_HOST",     "login.ml.youngjoygame.com")
 LOGIN_PORT     = _ei("MLBB_LOGIN_PORT",                 30021)
-CLIENT_VERSION = os.environ.get("MLBB_CLIENT_VERSION", "2.2.23.12351.1")
+CLIENT_VERSION = os.environ.get("MLBB_CLIENT_VERSION", "2.2.23.1235.1")
 CHANNEL        = os.environ.get("MLBB_CHANNEL",        "and_usa")
 LANGUAGE       = os.environ.get("MLBB_LANG",           "en")
 DEBUG_PROFILE  = os.environ.get("MLBB_DEBUG_PROFILE",  "0") == "1"
