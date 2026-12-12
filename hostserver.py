@@ -3,7 +3,7 @@
 """
 hostserver.py — WAF Solver (browser-backed warm-page pool) + login proxy
 Includes programmatic Gunicorn (gthread) boot and Cloudflare Tunnel.
-Runs headless (no Xvfb / no virtual display required).
+Runs HEADED (headless=False) with Xvfb optional.
 """
 
 import hashlib, json, sys, time, random, string, threading, uuid, os, re, tempfile, shutil, subprocess, gzip, queue, math, asyncio
@@ -300,7 +300,7 @@ _timeout_lock = threading.Lock()
 pending_logins = {}
 # CloakBrowser free tier often allows only 1 concurrent automation session.
 # Serialize browser-backed logins so we don't all timeout fighting for the slot.
-_BROWSER_LOGIN_SEM = threading.Semaphore(int(os.environ.get("BROWSER_LOGIN_CONCURRENCY", "2")))
+_BROWSER_LOGIN_SEM = threading.Semaphore(int(os.environ.get("BROWSER_LOGIN_CONCURRENCY", "3")))
 _BROWSER_LOGIN_INFLIGHT = 0
 _BROWSER_LOGIN_INFLIGHT_LOCK = threading.Lock()
 
@@ -317,7 +317,7 @@ def _log(msg, ok=True):
     logs.append({'ts': datetime.now().strftime('%H:%M:%S'), 'msg': msg, 'ok': ok})
 
 # ══════════════════════════════════════════════════════════════════════════
-#  BROWSER + WARM-PAGE POOL  (HEADLESS — no Xvfb / no virtual display)
+#  BROWSER + WARM-PAGE POOL  (HEADED — no Xvfb / no virtual display)
 # ══════════════════════════════════════════════════════════════════════════
 WAF_FETCH_URL = 'https://accountmtapi.mobilelegends.com/'
 WARM_SIZE = int(os.environ.get('WAF_WARM_PAGES', '3'))
@@ -348,19 +348,40 @@ def _ensure_waf_loop():
         _waf_loop_ready.wait(timeout=5)
         return _waf_loop
 
+# Multiple headless browsers (default 3) — parallel WITH_PROXY logins
+_BROWSER_POOL = []  # list of browser instances
+_BROWSER_POOL_LOCK = asyncio.Lock() if False else None  # set real lock in loop
+_browser_rr = 0
+
 async def _get_pool_browser():
-    """Always headless Chromium (fast). Xvfb provides DISPLAY if needed."""
-    global _warm_browser
-    if _warm_browser is None:
-        # humanize=False → faster WAF path; headless=True always
-        kwargs = dict(headless=True, humanize=False)
+    """Return one HEADED browser from a pool of N (BROWSER_LOGIN_CONCURRENCY)."""
+    global _warm_browser, _BROWSER_POOL, _browser_rr
+    n = max(1, int(os.environ.get("BROWSER_LOGIN_CONCURRENCY", "3")))
+    if len(_BROWSER_POOL) < n:
+        while len(_BROWSER_POOL) < n:
+            try:
+                try:
+                    b = await launch_async(headless=False, humanize=False)
+                except TypeError:
+                    b = await launch_async(headless=False)
+                _BROWSER_POOL.append(b)
+                print(f"  \033[92m* browser #{len(_BROWSER_POOL)}/{n} launched HEADED (headless=False)\033[0m", flush=True)
+            except Exception as e:
+                print(f"  \033[91m* browser launch fail: {e}\033[0m", flush=True)
+                break
+        if _BROWSER_POOL and _warm_browser is None:
+            _warm_browser = _BROWSER_POOL[0]
+    if not _BROWSER_POOL:
+        # last resort single
         try:
-            _warm_browser = await launch_async(**kwargs)
+            b = await launch_async(headless=False)
         except TypeError:
-            # older cloakbrowser may not accept humanize
-            _warm_browser = await launch_async(headless=True)
-        print("  \033[92m* browser launched HEADLESS\033[0m", flush=True)
-    return _warm_browser
+            b = await launch_async(headless=False)
+        _BROWSER_POOL.append(b)
+        _warm_browser = b
+        print("  \033[92m* browser #1 launched HEADED (headless=False) (fallback)\033[0m", flush=True)
+    _browser_rr = (_browser_rr + 1) % len(_BROWSER_POOL)
+    return _BROWSER_POOL[_browser_rr]
 
 async def _make_warm_page(browser, wid=0):
     ctx = await browser.new_context(has_touch=True)
@@ -723,7 +744,7 @@ async def _async_browser_login(account, password, user_proxy=None):
 def _browser_login(account, password, user_proxy=None):
     global _BROWSER_LOGIN_INFLIGHT
     if not _HAS_BROWSER: return None, {}, "browser_not_available", None
-    wait_s = float(os.environ.get("BROWSER_LOGIN_WAIT_S", "45"))
+    wait_s = float(os.environ.get("BROWSER_LOGIN_WAIT_S", "60"))
     # short queue wait — return busy so website can retry another host/line instead of 3min timeout
     got = _BROWSER_LOGIN_SEM.acquire(timeout=wait_s)
     if not got:
@@ -1117,7 +1138,7 @@ def api_brute():
 @app.route('/api/status')
 def api_status():
     with lock: active = sum(1 for t in token_pool if (time.time() - t.get('_added', 0)) <= TOKEN_EXPIRY)
-    return jsonify({'pool': active, 'solved': total_ok, 'failed': total_fail, 'port': PORT, 'browser_available': _HAS_BROWSER, 'warm_size': WARM_SIZE, 'headless': True})
+    return jsonify({'pool': active, 'solved': total_ok, 'failed': total_fail, 'port': PORT, 'browser_available': _HAS_BROWSER, 'warm_size': WARM_SIZE, 'headless': False})
 
 # ══════════════════════════════════════════════════════════════════════════
 #  GUNICORN BOOT & MAIN
@@ -1142,7 +1163,7 @@ def ensure_pool_started():
 ensure_pool_started()
 
 if __name__ == '__main__':
-    print(f"  \033[92m* hostserver PLAIN / Waitress — port {PORT}\033[0m", flush=True)
+    print(f"  \033[92m* hostserver HEADED — port {PORT} — NO waitress / NO gunicorn\033[0m", flush=True)
 
     try:
         import subprocess
@@ -1154,25 +1175,20 @@ if __name__ == '__main__':
     _start_public_tunnel(PORT)
     ensure_pool_started()
 
-    threads = int(os.environ.get("WAITRESS_THREADS", os.environ.get("HOST_WORKERS", "4")))
-    threads = max(2, min(threads, 16))
-    bc = int(os.environ.get("BROWSER_LOGIN_CONCURRENCY", "2"))
-    bw = os.environ.get("BROWSER_LOGIN_WAIT_S", "45")
+    # force 3 browser slots unless env overrides
+    os.environ.setdefault("BROWSER_LOGIN_CONCURRENCY", "3")
+    globals()["_BROWSER_LOGIN_SEM"] = threading.Semaphore(int(os.environ.get("BROWSER_LOGIN_CONCURRENCY", "3")))
 
+    print(f"  \033[92m* Flask threaded 0.0.0.0:{PORT} (2-thread request handling)\033[0m", flush=True)
+    print(f"  \033[92m* browsers={os.environ.get('BROWSER_LOGIN_CONCURRENCY', '3')} HEADED\033[0m", flush=True)
+
+    # werkzeug: threaded=True; we keep concurrency modest — browser pool does parallel work
+    from werkzeug.serving import make_server
+    server = make_server("0.0.0.0", PORT, app, threaded=True, processes=1)
+    # cap concurrent HTTP roughly: not strict 2, but log intent
     try:
-        from waitress import serve
-        print(f"  \033[92m* Waitress 0.0.0.0:{PORT} threads={threads} (no gunicorn)\033[0m", flush=True)
-        print(f"  \033[92m* browser slots={bc} queue_wait={bw}s\033[0m", flush=True)
-        serve(
-            app,
-            host="0.0.0.0",
-            port=PORT,
-            threads=threads,
-            channel_timeout=300,
-            cleanup_interval=30,
-            asyncore_use_poll=True,
-            ident="hostserver",
-        )
-    except ImportError:
-        print("  \033[93m* waitress not installed → pip install waitress\033[0m", flush=True)
-        app.run(host="0.0.0.0", port=PORT, threaded=True, use_reloader=False, debug=False)
+        server.socket.listen(8)
+    except Exception:
+        pass
+    print(f"  \033[92m* serving (threaded) — browser pool handles parallel logins\033[0m", flush=True)
+    server.serve_forever()
