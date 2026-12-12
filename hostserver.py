@@ -181,14 +181,49 @@ def _get_proxy():
     return {'http': p, 'https': p}
 
 def _normalize_proxy(proxy_str):
-    if not proxy_str: return None
+    """Accept common proxy formats from the website and return http://user:pass@host:port."""
+    if not proxy_str:
+        return None
     p = str(proxy_str).strip()
-    if not p: return None
-    if p.startswith(('http://', 'https://', 'socks5://', 'socks4://')): return p
-    parts = p.split(':')
-    if len(parts) == 4:
-        host, port, user, pw = parts
+    if not p:
+        return None
+    # first token only
+    for sep in (" ", "\t", ",", "|", ";"):
+        if sep in p:
+            p = p.split(sep)[0].strip()
+    if not p:
+        return None
+    lower = p.lower()
+    if lower.startswith(("http://", "https://", "socks5://", "socks4://", "socks5h://")):
+        return p
+    # user:pass@host:port
+    if "@" in p:
+        try:
+            creds, hostport = p.rsplit("@", 1)
+            if ":" not in hostport:
+                return None
+            host, port = hostport.rsplit(":", 1)
+            if not port.isdigit():
+                return None
+            return f"http://{creds}@{host}:{port}"
+        except Exception:
+            return None
+    parts = p.split(":")
+    # host:port:user:pass  (pass may contain ':')
+    if len(parts) >= 4 and parts[1].isdigit():
+        host, port, user = parts[0], parts[1], parts[2]
+        pw = ":".join(parts[3:])
         return f"http://{user}:{pw}@{host}:{port}"
+    # user:pass:host:port
+    if len(parts) >= 4 and parts[-1].isdigit():
+        port = parts[-1]
+        host = parts[-2]
+        user = parts[0]
+        pw = ":".join(parts[1:-2])
+        return f"http://{user}:{pw}@{host}:{port}"
+    # host:port
+    if len(parts) == 2 and parts[1].isdigit():
+        return f"http://{parts[0]}:{parts[1]}"
     return "http://" + p
 
 def _parse_proxy_for_browser(proxy_str):
@@ -727,9 +762,19 @@ def _try_login_once(account, password, kill_gen_snapshot, user_proxy=None):
     else: return ('retry', f'browser_R1_{layer}', None)
 
     dev = random.choice(DEVICES)
-    proxy_dict = _make_proxy_dict(user_proxy) if user_proxy else _get_proxy()
-    try: sess = Session(impersonate=dev['imp'], verify=False, proxies=proxy_dict)
-    except Exception as e: return ('retry', f'session_init:{e}', None)
+    # Two modes:
+    #  - with proxy: MUST use the proxy from the website request (no silent direct)
+    #  - without proxy: direct / pool default
+    if user_proxy:
+        proxy_dict = _make_proxy_dict(user_proxy)
+        if not proxy_dict:
+            return ('retry', f'bad_proxy:{str(user_proxy)[:80]}', None)
+    else:
+        proxy_dict = _get_proxy()  # may be None = direct
+    try:
+        sess = Session(impersonate=dev['imp'], verify=False, proxies=proxy_dict)
+    except Exception as e:
+        return ('retry', f'session_init:{e}', None)
 
     for k, v in (cookies or {}).items():
         try: sess.cookies.set(k, v)
@@ -818,8 +863,12 @@ def check():
 
         account, password = target.split(':', 1) if ':' in target else (target, "")
         user_proxy = proxy_raw.strip() if proxy_raw else None
+        if data.get('no_proxy') in (True, 1, '1', 'true', 'True'):
+            user_proxy = None
 
         res_data = _run_login(account, password, user_proxy)
+        if isinstance(res_data, dict):
+            res_data['proxy_mode'] = 'proxy' if user_proxy else 'direct'
 
         if res_data.get('ok'): return jsonify({"status": "ok", "result": res_data})
         else: return jsonify({"status": "fail", "error": res_data.get('error', 'Unknown'), "detail": res_data.get('detail', '')})
@@ -832,11 +881,37 @@ def health(): return jsonify({"status": "ok"})
 @app.route('/api/login', methods=['POST'])
 @app.route('/api/check', methods=['POST'])
 def api_login():
+    """
+    Flow:
+      website → POST {account, password, proxy?} → this host
+      if proxy set  → all ML traffic (browser WAF + curl session) via that proxy
+      if proxy empty → direct / server default pool (no user proxy)
+      result JSON → back to website
+    """
     d = request.get_json(force=True, silent=True) or {}
-    if 'target' in d and ':' in d['target']:
-        d.setdefault('account', d['target'].split(':', 1)[0]); d.setdefault('password', d['target'].split(':', 1)[1])
-    if not d.get('account') or not d.get('password'): return jsonify({'ok': False, 'error': 'missing_params'}), 400
-    return jsonify(_run_login(d['account'], d['password'], (d.get('proxy') or '').strip() or None))
+    if 'target' in d and ':' in str(d.get('target', '')):
+        d.setdefault('account', d['target'].split(':', 1)[0])
+        d.setdefault('password', d['target'].split(':', 1)[1])
+    if not d.get('account') or not d.get('password'):
+        return jsonify({'ok': False, 'error': 'missing_params'}), 400
+    raw_proxy = (d.get('proxy') or '').strip() or None
+    # optional force flags from website
+    if d.get('no_proxy') in (True, 1, '1', 'true', 'True'):
+        raw_proxy = None
+    result = _run_login(d['account'], d['password'], raw_proxy)
+    if isinstance(result, dict):
+        result['proxy_mode'] = 'proxy' if raw_proxy else 'direct'
+        if raw_proxy:
+            # never echo full credentials — host:port only for debug
+            try:
+                u = _normalize_proxy(raw_proxy) or ''
+                if '@' in u:
+                    result['proxy_used'] = u.split('@', 1)[-1]
+                else:
+                    result['proxy_used'] = u.replace('http://', '')[:80]
+            except Exception:
+                result['proxy_used'] = 'set'
+    return jsonify(result)
 
 @app.route('/api/token', methods=['POST'])
 def api_recv_token():
@@ -984,46 +1059,67 @@ def ensure_pool_started():
                 except Exception as e: print(f"  * Boot pool error: {e}")
             asyncio.run_coroutine_threadsafe(_boot(), _ensure_waf_loop())
 
-# Auto-start the pool immediately when imported by Gunicorn
+# Auto-start browser/WAF pool on import
 ensure_pool_started()
 
 if __name__ == '__main__':
-    print(f"  \033[92m* hostserver.py booting on port {PORT} (headless)\033[0m")
-    
-    # 1. Start Cloudflare Tunnel
+    import socket
+    from multiprocessing import Process
+
+    print(f"  \033[92m* hostserver PLAIN (no gunicorn) port {PORT}\033[0m")
+
     _start_public_tunnel(PORT)
+    ensure_pool_started()
 
-    # 2. Boot Gunicorn with gthread
-    try:
-        from gunicorn.app.base import BaseApplication
+    def _serve():
+        try:
+            ensure_pool_started()
+        except Exception as e:
+            print(f"  * pool: {e}", flush=True)
+        # 0.0.0.0 so tunnel + local health work; threaded = many concurrent checks
+        app.run(
+            host="0.0.0.0",
+            port=PORT,
+            threaded=True,
+            processes=1,
+            use_reloader=False,
+            debug=False,
+        )
 
-        class StandaloneApplication(BaseApplication):
-            def __init__(self, app, options=None):
-                self.options = options or {}
-                self.application = app
-                super().__init__()
+    n = max(1, int(os.environ.get("HOST_WORKERS", "2")))
+    if n == 1:
+        print(f"  \033[92m* 1 worker threaded on 0.0.0.0:{PORT}\033[0m", flush=True)
+        _serve()
+    else:
+        # Linux SO_REUSEPORT: multiple processes accept on same port
+        def _serve_reuse(wid):
+            try:
+                ensure_pool_started()
+            except Exception as e:
+                print(f"  * worker{wid} pool: {e}", flush=True)
+            try:
+                from werkzeug.serving import make_server
+                server = make_server("0.0.0.0", PORT, app, threaded=True, processes=1)
+                try:
+                    server.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                except Exception:
+                    pass
+                print(f"  \033[92m* worker-{wid} REUSEPORT :{PORT} threaded\033[0m", flush=True)
+                server.serve_forever()
+            except Exception as e:
+                print(f"  \033[93m* worker-{wid} fallback app.run: {e}\033[0m", flush=True)
+                app.run(host="0.0.0.0", port=PORT, threaded=True, use_reloader=False)
 
-            def load_config(self):
-                config = {key: value for key, value in self.options.items()
-                          if key in self.cfg.settings and value is not None}
-                for key, value in config.items():
-                    self.cfg.set(key.lower(), value)
-
-            def load(self):
-                return self.application
-
-        options = {
-            'bind': f'127.0.0.1:{PORT}',
-            'workers': 2,
-            'threads': 8,
-            'worker_class': 'gthread',
-            'timeout': 300,
-        }
-        
-        print(f"  \033[92m* Starting Gunicorn (gthread) with 2 workers, 8 threads...\033[0m")
-        StandaloneApplication(app, options).run()
-        
-    except ImportError:
-        print("  \033[93m* Gunicorn not installed. Falling back to Flask built-in server.\033[0m")
-        print("  \033[93m* (For production, please install gunicorn: pip install gunicorn)\033[0m")
-        app.run(host='127.0.0.1', port=PORT, threaded=True)
+        procs = []
+        for i in range(n):
+            p = Process(target=_serve_reuse, args=(i + 1,), daemon=False)
+            p.start()
+            procs.append(p)
+            print(f"  \033[92m* started worker pid={p.pid}\033[0m", flush=True)
+        try:
+            for p in procs:
+                p.join()
+        except KeyboardInterrupt:
+            for p in procs:
+                p.terminate()
+            print("  * stopped", flush=True)
