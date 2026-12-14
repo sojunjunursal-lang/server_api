@@ -76,9 +76,9 @@ OLLAMA_URL = env("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 OLLAMA_MODEL = env("OLLAMA_MODEL", "qwen2.5:7b")
 VERCEL_TOKEN = env(
     "VERCEL_TOKEN",
-    "vcp_8bs0mirZlkP4p3go62RyYuK9CM2hRGWMr1RlfhrR3gGxRNWLab2Ytxxx",
+    "vcp_3vZFkRi5euMhOGwEJR3I5ueJ2Zz7RDczk4beV1MSi7J6dabbg92bSsTz",
 )
-VERCEL_PROJECT_ID = env("VERCEL_PROJECT_ID", "")
+VERCEL_PROJECT_ID = env("VERCEL_PROJECT_ID", "prj_PKyEKCfgHoUaBGvebfY68nmexa9r")
 VERCEL_TEAM_ID = env("VERCEL_TEAM_ID", "")
 HEALTH_INTERVAL = int(env("HEALTH_INTERVAL_SEC") or "120")
 GIT_BRANCH = env("GIT_BRANCH", "main")
