@@ -63,7 +63,7 @@ def env(key: str, default: str = "") -> str:
 # ── HARDCODED (VPS Telegram bot — private host). Env optional override. ──
 TELEGRAM_BOT_TOKEN = env(
     "TELEGRAM_BOT_TOKEN",
-    "9096160360:AAHHFOgRE1u2FeppzO54XsWkDXjcqtsTY_w",
+    "9096160360:AAEq9Nd3TXmlyClvkhE7gyop36LF5hv4rn4",
 )
 # LOCKED — Boss Shin only. Walang ibang ID, kahit may env.
 OWNER_TG_ID = 8621676055
