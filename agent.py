@@ -1,0 +1,822 @@
+#!/usr/bin/env python3
+"""
+Website AI Agent — Telegram + Ollama (qwen2.5:7b) + GitHub + Playwright
+Boss Shin / VPS watcher
+
+ENV (required — huwag i-hardcode):
+  TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_IDS, GITHUB_TOKEN, GITHUB_REPO,
+  SITE_URL, REPO_PATH
+
+Optional:
+  OLLAMA_URL, OLLAMA_MODEL, VERCEL_TOKEN, VERCEL_PROJECT_ID, VERCEL_TEAM_ID,
+  HEALTH_INTERVAL_SEC, GIT_BRANCH, AGENT_NAME
+
+Vercel auto-redeploy on git push. Agent kumukuha ng bagong URL via API
+(/url command o after push).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+import subprocess
+import sys
+import time
+import traceback
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+try:
+    import httpx
+except ImportError:
+    print("pip install httpx")
+    sys.exit(1)
+
+try:
+    from telegram import Update, InputFile
+    from telegram.ext import (
+        Application,
+        CommandHandler,
+        MessageHandler,
+        ContextTypes,
+        filters,
+    )
+except ImportError:
+    print("pip install python-telegram-bot==21.6")
+    sys.exit(1)
+
+try:
+    from playwright.async_api import async_playwright
+    HAS_PW = True
+except ImportError:
+    HAS_PW = False
+
+
+def env(key: str, default: str = "") -> str:
+    return (os.environ.get(key) or default).strip()
+
+
+# ── HARDCODED (VPS Telegram bot — private host). Env optional override. ──
+TELEGRAM_BOT_TOKEN = env(
+    "TELEGRAM_BOT_TOKEN",
+    "9096160360:AAHHFOgRE1u2FeppzO54XsWkDXjcqtsTY_w",
+)
+# LOCKED — Boss Shin only. Walang ibang ID, kahit may env.
+OWNER_TG_ID = 8621676055
+ALLOWED_IDS = {OWNER_TG_ID}
+GITHUB_TOKEN = env("GITHUB_TOKEN", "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")
+GITHUB_REPO = env("GITHUB_REPO", "sojunjunursal-lang/vercel-upass")
+SITE_URL = env("SITE_URL", "https://vercel-upass-ndntckh1l-webbase2.vercel.app")  # /url will refresh after deploy
+REPO_PATH = Path(env("REPO_PATH", "/home/sysadmin/vercel-upass")).expanduser().resolve()
+OLLAMA_URL = env("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
+OLLAMA_MODEL = env("OLLAMA_MODEL", "qwen2.5:7b")
+VERCEL_TOKEN = env(
+    "VERCEL_TOKEN",
+    "vcp_8bs0mirZlkP4p3go62RyYuK9CM2hRGWMr1RlfhrR3gGxRNWLab2Ytxxx",
+)
+VERCEL_PROJECT_ID = env("VERCEL_PROJECT_ID", "")
+VERCEL_TEAM_ID = env("VERCEL_TEAM_ID", "")
+HEALTH_INTERVAL = int(env("HEALTH_INTERVAL_SEC") or "120")
+GIT_BRANCH = env("GIT_BRANCH", "main")
+AGENT_NAME = env("AGENT_NAME", "AgentShin")
+SCREENSHOT_DIR = Path(env("SCREENSHOT_DIR") or str(REPO_PATH / ".agent_shots"))
+MAX_CTX_CHARS = int(env("MAX_CTX_CHARS") or "28000")
+MAX_EDIT_FILES = int(env("MAX_EDIT_FILES") or "8")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[logging.StreamHandler(sys.stdout)],
+)
+log = logging.getLogger("agent")
+
+if not TELEGRAM_BOT_TOKEN or not GITHUB_TOKEN:
+    print("Token empty — check hardcoded block sa agent.py")
+    sys.exit(1)
+
+if not REPO_PATH.is_dir():
+    print(f"REPO_PATH wala pa: {REPO_PATH}")
+    print("Clone muna: git clone https://github.com/%s.git %s" % (GITHUB_REPO, REPO_PATH))
+    # huwag exit — baka i-create pa; warn lang
+
+SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
+
+_last_up: Optional[bool] = None
+_chat_ids_notify: set[int] = {OWNER_TG_ID}
+
+
+def allowed(update: Update) -> bool:
+    """Sakin lang (8621676055). Ibang user = silent ignore, no reply."""
+    u = update.effective_user
+    if not u:
+        return False
+    if u.id != OWNER_TG_ID and u.id not in ALLOWED_IDS:
+        log.warning(
+            "BLOCKED hijack attempt user_id=%s username=%s chat=%s",
+            u.id,
+            getattr(u, "username", None),
+            update.effective_chat.id if update.effective_chat else None,
+        )
+        return False
+    return True
+
+
+def run_cmd(args: list[str], cwd: Optional[Path] = None, timeout: int = 120) -> tuple[int, str, str]:
+    try:
+        p = subprocess.run(
+            args,
+            cwd=str(cwd or REPO_PATH),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+        return p.returncode, p.stdout or "", p.stderr or ""
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout"
+    except Exception as e:
+        return 1, "", str(e)
+
+
+def ensure_git_remote() -> None:
+    code, out, _ = run_cmd(["git", "remote", "get-url", "origin"])
+    if code != 0:
+        url = f"https://x-access-token:{GITHUB_TOKEN}@github.com/{GITHUB_REPO}.git"
+        run_cmd(["git", "remote", "add", "origin", url])
+        return
+    url = out.strip()
+    if "github.com" in url and GITHUB_TOKEN not in url:
+        if url.startswith("git@"):
+            m = re.search(r"github\.com[:/](.+?)(?:\.git)?$", url)
+            path = m.group(1) if m else GITHUB_REPO
+            new = f"https://x-access-token:{GITHUB_TOKEN}@github.com/{path}.git"
+        elif url.startswith("https://"):
+            new = re.sub(
+                r"https://([^@]+@)?github\.com/",
+                f"https://x-access-token:{GITHUB_TOKEN}@github.com/",
+                url,
+            )
+        else:
+            new = f"https://x-access-token:{GITHUB_TOKEN}@github.com/{GITHUB_REPO}.git"
+        run_cmd(["git", "remote", "set-url", "origin", new])
+
+
+def git_status() -> str:
+    _, o, e = run_cmd(["git", "status", "--porcelain", "-b"])
+    return (o or e).strip() or "(clean)"
+
+
+def git_pull() -> str:
+    ensure_git_remote()
+    run_cmd(["git", "fetch", "origin", GIT_BRANCH], timeout=180)
+    code, o, e = run_cmd(["git", "pull", "--ff-only", "origin", GIT_BRANCH], timeout=180)
+    return f"exit={code}\n{o}\n{e}".strip()
+
+
+def git_commit_push(message: str) -> str:
+    ensure_git_remote()
+    run_cmd(["git", "add", "-A"])
+    code, o, _ = run_cmd(["git", "diff", "--cached", "--name-only"])
+    if not (o or "").strip():
+        return "Walang changes para i-commit."
+    code, o, e = run_cmd(["git", "commit", "-m", message])
+    if code != 0 and "nothing to commit" in (o + e).lower():
+        return "Walang changes para i-commit."
+    if code != 0:
+        return f"commit fail:\n{o}\n{e}"
+    code2, o2, e2 = run_cmd(["git", "push", "origin", GIT_BRANCH], timeout=180)
+    return f"commit ok\npush exit={code2}\n{o2}\n{e2}".strip()
+
+
+def list_repo_files(limit: int = 80) -> list[str]:
+    files: list[str] = []
+    skip = {".git", "node_modules", ".next", "__pycache__", ".agent_shots", "dist", "build", ".vercel"}
+    for root, dirs, names in os.walk(REPO_PATH):
+        dirs[:] = [d for d in dirs if d not in skip and not d.startswith(".")]
+        for n in names:
+            if n.startswith(".") and n not in (".env.example",):
+                continue
+            rel = str(Path(root, n).relative_to(REPO_PATH))
+            if any(x in rel for x in ("node_modules", ".git/")):
+                continue
+            files.append(rel)
+            if len(files) >= limit:
+                return files
+    return files
+
+
+def read_file(rel: str, max_chars: int = 12000) -> str:
+    path = (REPO_PATH / rel).resolve()
+    if not str(path).startswith(str(REPO_PATH)):
+        return "ERROR: path escape blocked"
+    if not path.is_file():
+        return f"ERROR: not found: {rel}"
+    try:
+        data = path.read_text(encoding="utf-8", errors="replace")
+    except Exception as e:
+        return f"ERROR: {e}"
+    if len(data) > max_chars:
+        return data[:max_chars] + f"\n\n… [truncated {len(data) - max_chars} chars]"
+    return data
+
+
+def write_file(rel: str, content: str) -> str:
+    path = (REPO_PATH / rel).resolve()
+    if not str(path).startswith(str(REPO_PATH)):
+        return "ERROR: path escape blocked"
+    low = rel.lower()
+    if any(x in low for x in (".env", "credentials", "secret", "id_rsa", ".pem")):
+        return "ERROR: refusing to write secret-looking path"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return f"OK wrote {rel} ({len(content)} bytes)"
+
+
+SYSTEM_PROMPT = f"""Ikaw si {AGENT_NAME}, AI agent ni Boss Shin.
+Tono: Tagalog, tropa, diretso.
+Focus: website repo {GITHUB_REPO}, live site {SITE_URL}.
+Huwag mag-hardcode ng tokens. Huwag i-edit ang .env.
+Pag may file edit, may JSON block sa dulo:
+
+```json
+{{
+  "reply": "maikling mensahe (Tagalog)",
+  "edits": [{{"path": "file.ext", "content": "buong file content"}}],
+  "commit_message": "msg o null",
+  "push": true,
+  "check_site": true,
+  "actions": []
+}}
+```
+
+actions optional: git_pull, git_status, list_files, fetch_url
+edits = buong file, max {MAX_EDIT_FILES}. Chat lang = edits=[], push=false.
+"""
+
+
+async def ollama_chat(user_text: str, extra_context: str = "") -> str:
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    if extra_context:
+        messages.append({"role": "system", "content": extra_context[:MAX_CTX_CHARS]})
+    messages.append({"role": "user", "content": user_text})
+    payload = {
+        "model": OLLAMA_MODEL,
+        "messages": messages,
+        "stream": False,
+        "options": {"temperature": 0.3, "num_ctx": 8192},
+    }
+    async with httpx.AsyncClient(timeout=300.0) as client:
+        r = await client.post(f"{OLLAMA_URL}/api/chat", json=payload)
+        r.raise_for_status()
+        data = r.json()
+        return (data.get("message") or {}).get("content") or ""
+
+
+def extract_json_plan(text: str) -> dict:
+    m = re.search(r"```json\s*(\{[\s\S]*?\})\s*```", text)
+    if m:
+        try:
+            return json.loads(m.group(1))
+        except json.JSONDecodeError:
+            pass
+    idx = text.rfind("{")
+    if idx >= 0:
+        blob = text[idx:]
+        depth = 0
+        end = -1
+        for i, ch in enumerate(blob):
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = i + 1
+                    break
+        if end > 0:
+            try:
+                return json.loads(blob[:end])
+            except json.JSONDecodeError:
+                pass
+    return {
+        "reply": text.strip()[:3500] or "OK.",
+        "edits": [],
+        "commit_message": None,
+        "push": False,
+        "check_site": False,
+        "actions": [],
+    }
+
+
+def build_context_for_task(task: str) -> str:
+    files = list_repo_files(120)
+    keywords = [w for w in re.findall(r"[a-zA-Z0-9_\-./]+", task.lower()) if len(w) > 2]
+    priority = [
+        "index.html",
+        "package.json",
+        "vercel.json",
+        "README.md",
+        "app.js",
+        "api/check.js",
+        "public/app.js",
+    ]
+    chosen: list[str] = []
+    for pth in priority:
+        if (REPO_PATH / pth).is_file() and pth not in chosen:
+            chosen.append(pth)
+    for f in files:
+        fl = f.lower()
+        if any(k in fl for k in keywords) and f not in chosen:
+            chosen.append(f)
+        if len(chosen) >= 10:
+            break
+    parts = [
+        f"REPO_PATH={REPO_PATH}",
+        f"SITE_URL={SITE_URL}",
+        f"branch={GIT_BRANCH}",
+        "FILES:\n" + "\n".join(files[:60]),
+    ]
+    for rel in chosen[:10]:
+        parts.append(f"\n===== FILE: {rel} =====\n{read_file(rel)}")
+    return "\n".join(parts)[:MAX_CTX_CHARS]
+
+
+# ── Vercel URL (bagong deployment URL) ───────────────────────────────────────
+def _vercel_headers() -> dict:
+    return {"Authorization": f"Bearer {VERCEL_TOKEN}"}
+
+
+def _vercel_params() -> dict:
+    p: dict[str, Any] = {}
+    if VERCEL_TEAM_ID:
+        p["teamId"] = VERCEL_TEAM_ID
+    return p
+
+
+def _norm_url(u: Optional[str]) -> Optional[str]:
+    if not u:
+        return None
+    u = str(u).strip()
+    if not u.startswith("http"):
+        u = "https://" + u
+    return u
+
+
+async def fetch_latest_vercel_url(wait_ready: bool = False, max_wait_sec: int = 90) -> dict:
+    """
+    Kunin ang latest deployment URL + production domain.
+    Ina-update ang global SITE_URL (production kung meron, else latest deploy).
+    """
+    global SITE_URL
+    out: dict[str, Any] = {
+        "ok": False,
+        "url": SITE_URL,
+        "production_url": None,
+        "state": None,
+        "deployment_id": None,
+        "active_site_url": SITE_URL,
+        "raw_note": "",
+    }
+    if not VERCEL_TOKEN:
+        out["raw_note"] = "VERCEL_TOKEN missing — di makukuha ang new URL."
+        return out
+
+    headers = _vercel_headers()
+    async with httpx.AsyncClient(timeout=45.0, headers=headers) as client:
+        project_id = VERCEL_PROJECT_ID
+
+        if not project_id and GITHUB_REPO:
+            try:
+                pr = await client.get(
+                    "https://api.vercel.com/v9/projects",
+                    params={**_vercel_params(), "search": GITHUB_REPO.split("/")[-1], "limit": 20},
+                )
+                if pr.status_code == 200:
+                    for proj in (pr.json() or {}).get("projects") or []:
+                        link = proj.get("link") or {}
+                        repo = f"{link.get('org') or link.get('owner') or ''}/{link.get('repo') or ''}".strip("/")
+                        name = proj.get("name") or ""
+                        if GITHUB_REPO.lower() in repo.lower() or name in GITHUB_REPO or GITHUB_REPO.endswith(name):
+                            project_id = proj.get("id")
+                            targets = (proj.get("targets") or {}).get("production") or {}
+                            prod = targets.get("alias") or targets.get("url")
+                            aliases = proj.get("alias") or []
+                            if not prod and aliases:
+                                a0 = aliases[0]
+                                prod = a0 if isinstance(a0, str) else (a0 or {}).get("domain")
+                            out["production_url"] = _norm_url(prod)
+                            break
+            except Exception as e:
+                out["raw_note"] += f" project_search:{e}"
+
+        async def once():
+            q = {**_vercel_params(), "limit": 5}
+            if project_id:
+                q["projectId"] = project_id
+            r = await client.get("https://api.vercel.com/v6/deployments", params=q)
+            if r.status_code != 200:
+                return None, f"deployments HTTP {r.status_code}: {(r.text or '')[:200]}"
+            items = (r.json() or {}).get("deployments") or []
+            if not items:
+                return None, "no deployments"
+            return items[0], None
+
+        dep, err = await once()
+        if wait_ready:
+            deadline = time.time() + max_wait_sec
+            while time.time() < deadline:
+                dep, err = await once()
+                if dep:
+                    st = (dep.get("readyState") or dep.get("state") or "").upper()
+                    if st in ("READY", "ACTIVE"):
+                        break
+                await asyncio.sleep(5)
+
+        if not dep:
+            out["raw_note"] = err or "no deployment"
+            return out
+
+        out["state"] = dep.get("readyState") or dep.get("state")
+        out["deployment_id"] = dep.get("uid") or dep.get("id")
+        out["url"] = _norm_url(dep.get("url"))
+        out["ok"] = True
+        prefer = out.get("production_url") or out.get("url")
+        if prefer:
+            SITE_URL = prefer
+            out["active_site_url"] = SITE_URL
+        out["raw_note"] = f"state={out['state']} dep={out['deployment_id']}"
+        return out
+
+
+async def vercel_status() -> str:
+    if not VERCEL_TOKEN:
+        return "VERCEL_TOKEN not set — kailangan para kunin ang new URL."
+    info = await fetch_latest_vercel_url(wait_ready=False)
+    lines = [
+        f"Active SITE_URL: {SITE_URL}",
+        f"Latest deploy URL: {info.get('url')}",
+        f"Production URL: {info.get('production_url') or 'n/a'}",
+        f"State: {info.get('state')}",
+        f"Deployment: {info.get('deployment_id')}",
+        info.get("raw_note") or "",
+    ]
+    try:
+        async with httpx.AsyncClient(timeout=30.0, headers=_vercel_headers()) as client:
+            q = {**_vercel_params(), "limit": 3}
+            if VERCEL_PROJECT_ID:
+                q["projectId"] = VERCEL_PROJECT_ID
+            r = await client.get("https://api.vercel.com/v6/deployments", params=q)
+            if r.status_code == 200:
+                for d in (r.json() or {}).get("deployments") or []:
+                    u = _norm_url(d.get("url"))
+                    st = d.get("readyState") or d.get("state")
+                    lines.append(f"- {st}: {u}")
+            else:
+                lines.append(f"list HTTP {r.status_code}: {(r.text or '')[:200]}")
+    except Exception as e:
+        lines.append(f"err: {e}")
+    return "\n".join(lines)
+
+
+async def check_site(screenshot: bool = True) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "url": SITE_URL,
+        "ok": False,
+        "status": None,
+        "error": None,
+        "screenshot": None,
+        "ts": datetime.now(timezone.utc).isoformat(),
+    }
+    try:
+        async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as client:
+            r = await client.get(SITE_URL, headers={"User-Agent": "AgentShinHealth/1.0"})
+            result["status"] = r.status_code
+            result["ok"] = 200 <= r.status_code < 400
+    except Exception as e:
+        result["error"] = str(e)
+        result["ok"] = False
+
+    if screenshot and HAS_PW:
+        shot = SCREENSHOT_DIR / f"site_{int(time.time())}.png"
+        try:
+            async with async_playwright() as p:
+                browser = await p.chromium.launch(headless=True)
+                page = await browser.new_page(viewport={"width": 1280, "height": 720})
+                resp = await page.goto(SITE_URL, wait_until="domcontentloaded", timeout=45000)
+                if resp is not None:
+                    result["status"] = resp.status
+                    result["ok"] = 200 <= resp.status < 400
+                await page.screenshot(path=str(shot), full_page=False)
+                await browser.close()
+            result["screenshot"] = str(shot)
+        except Exception as e:
+            result["error"] = (result.get("error") or "") + f" | pw: {e}"
+    elif screenshot and not HAS_PW:
+        result["error"] = (result.get("error") or "") + " | playwright not installed"
+    return result
+
+
+async def apply_plan(plan: dict, context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> str:
+    notes: list[str] = []
+    notes.append(plan.get("reply") or "OK.")
+
+    for act in plan.get("actions") or []:
+        a = str(act).lower().strip()
+        if a == "git_pull":
+            notes.append("git_pull:\n" + git_pull())
+        elif a == "git_status":
+            notes.append("git_status:\n" + git_status())
+        elif a == "list_files":
+            notes.append("files:\n" + "\n".join(list_repo_files(50)))
+        elif a in ("fetch_url", "get_url", "vercel_url"):
+            info = await fetch_latest_vercel_url(wait_ready=True, max_wait_sec=60)
+            notes.append(
+                f"URL active={SITE_URL}\n"
+                f"deploy={info.get('url')}\n"
+                f"prod={info.get('production_url')}\n"
+                f"state={info.get('state')}"
+            )
+
+    edits = plan.get("edits") or []
+    if not isinstance(edits, list):
+        edits = []
+    written: list[str] = []
+    for ed in edits[:MAX_EDIT_FILES]:
+        if not isinstance(ed, dict):
+            continue
+        path = str(ed.get("path") or "").strip().lstrip("./")
+        content = ed.get("content")
+        if not path or content is None:
+            continue
+        if not isinstance(content, str):
+            content = json.dumps(content, ensure_ascii=False, indent=2)
+        written.append(f"{path}: {write_file(path, content)}")
+    if written:
+        notes.append("writes:\n" + "\n".join(written))
+
+    do_push = bool(plan.get("push")) and bool(written)
+    if do_push:
+        msg = plan.get("commit_message") or f"agent: update {datetime.now().strftime('%Y-%m-%d %H:%M')}"
+        notes.append("git:\n" + git_commit_push(str(msg)[:180]))
+        # GitHub push → Vercel auto redeploy → kunin bagong URL
+        notes.append("Vercel auto-deploy… kinukuha ang latest URL…")
+        await asyncio.sleep(12)
+        try:
+            info = await fetch_latest_vercel_url(wait_ready=True, max_wait_sec=120)
+            notes.append(
+                "New URL:\n"
+                f"  active: {info.get('active_site_url') or SITE_URL}\n"
+                f"  deploy: {info.get('url')}\n"
+                f"  production: {info.get('production_url') or 'n/a'}\n"
+                f"  state: {info.get('state')}"
+            )
+        except Exception as e:
+            notes.append(f"URL fetch fail: {e}")
+
+    if plan.get("check_site") or do_push:
+        health = await check_site(screenshot=True)
+        notes.append(
+            f"site: ok={health.get('ok')} status={health.get('status')} "
+            f"url={health.get('url')} err={health.get('error')}"
+        )
+        shot = health.get("screenshot")
+        if shot and Path(shot).is_file():
+            try:
+                with open(shot, "rb") as f:
+                    await context.bot.send_photo(
+                        chat_id=chat_id,
+                        photo=InputFile(f, filename="site.png"),
+                        caption=f"{SITE_URL} · HTTP {health.get('status')} · ok={health.get('ok')}",
+                    )
+            except Exception as e:
+                notes.append(f"screenshot send fail: {e}")
+
+    return "\n\n".join(notes)[:4000]
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return
+    _chat_ids_notify.add(update.effective_chat.id)
+    await update.message.reply_text(
+        f"Oy Boss. Ako si {AGENT_NAME}.\n"
+        f"Site: {SITE_URL}\n"
+        f"Repo: {GITHUB_REPO}\n"
+        f"Model: {OLLAMA_MODEL}\n\n"
+        "Commands:\n"
+        "/status — health + screenshot\n"
+        "/url — kunin ang bagong Vercel URL\n"
+        "/pull — git pull\n"
+        "/files — list files\n"
+        "/vercel — deployments list\n"
+        "/help — help\n\n"
+        "Chat ka lang: paayos URL, gawan ng page, etc."
+    )
+
+
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return
+    await update.message.reply_text(
+        "Direktahin mo ako sa Tagalog.\n"
+        "• /url — latest / production URL after redeploy\n"
+        "• check mo site ko\n"
+        "• paayos yung index.html\n"
+        "Push sa GitHub = auto Vercel redeploy; kukuha ako ng new URL."
+    )
+
+
+async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return
+    await update.message.reply_text("Checking site…")
+    h = await check_site(screenshot=True)
+    await update.message.reply_text(
+        f"URL: {h['url']}\nOK: {h['ok']}\nHTTP: {h['status']}\n"
+        f"Err: {h.get('error') or 'none'}\nGit: {git_status()[:400]}"
+    )
+    shot = h.get("screenshot")
+    if shot and Path(shot).is_file():
+        with open(shot, "rb") as f:
+            await update.message.reply_photo(photo=InputFile(f, filename="status.png"))
+
+
+async def cmd_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return
+    await update.message.reply_text("Kinukuha ang bagong Vercel URL…")
+    info = await fetch_latest_vercel_url(wait_ready=True, max_wait_sec=90)
+    await update.message.reply_text(
+        f"Active SITE_URL (health checks):\n{SITE_URL}\n\n"
+        f"Latest deployment URL:\n{info.get('url')}\n\n"
+        f"Production URL:\n{info.get('production_url') or 'n/a'}\n\n"
+        f"State: {info.get('state')}\n"
+        f"Deployment ID: {info.get('deployment_id')}\n"
+        f"{info.get('raw_note') or ''}"
+    )
+
+
+async def cmd_pull(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return
+    await update.message.reply_text(git_pull()[:3500])
+
+
+async def cmd_files(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return
+    await update.message.reply_text("Files:\n" + "\n".join(list_repo_files(80))[:3500])
+
+
+async def cmd_vercel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return
+    await update.message.reply_text("Kinukuha ang Vercel info…")
+    await update.message.reply_text((await vercel_status())[:3500])
+
+
+async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return
+    if not update.message or not update.message.text:
+        return
+    _chat_ids_notify.add(update.effective_chat.id)
+    text = update.message.text.strip()
+    if not text:
+        return
+
+    # shortcut natural language for URL
+    low = text.lower()
+    if any(
+        x in low
+        for x in (
+            "new url",
+            "bagong url",
+            "anong url",
+            "ano url",
+            "kunin url",
+            "get url",
+            "live url",
+            "vercel url",
+        )
+    ):
+        await cmd_url(update, context)
+        return
+
+    await update.message.chat.send_action("typing")
+    await update.message.reply_text("Sige, tinitingnan ko…")
+    try:
+        ctx = build_context_for_task(text)
+        raw = await ollama_chat(text, extra_context=ctx)
+        plan = extract_json_plan(raw)
+        if not plan.get("edits"):
+            plan["push"] = False
+        result = await apply_plan(plan, context, update.effective_chat.id)
+        await update.message.reply_text(result[:4000])
+    except Exception as e:
+        log.exception("on_text")
+        await update.message.reply_text(f"May error Boss:\n{e}\n{traceback.format_exc()[-800:]}")
+
+
+async def health_loop(app: Application):
+    global _last_up
+    await asyncio.sleep(15)
+    while True:
+        try:
+            h = await check_site(screenshot=False)
+            up = bool(h.get("ok"))
+            log.info("health ok=%s status=%s url=%s", up, h.get("status"), SITE_URL)
+            if _last_up is None:
+                _last_up = up
+            elif _last_up and not up:
+                for cid in list(_chat_ids_notify):
+                    try:
+                        await app.bot.send_message(
+                            cid,
+                            f"⚠️ Site DOWN\n{SITE_URL}\nHTTP: {h.get('status')}\n{h.get('error')}",
+                        )
+                    except Exception:
+                        pass
+                try:
+                    git_pull()
+                except Exception:
+                    pass
+                await asyncio.sleep(20)
+                h2 = await check_site(screenshot=True)
+                for cid in list(_chat_ids_notify):
+                    try:
+                        await app.bot.send_message(
+                            cid,
+                            f"Recheck: ok={h2.get('ok')} HTTP={h2.get('status')}\n{SITE_URL}",
+                        )
+                        shot = h2.get("screenshot")
+                        if shot and Path(shot).is_file():
+                            with open(shot, "rb") as f:
+                                await app.bot.send_photo(cid, photo=InputFile(f, filename="down.png"))
+                    except Exception:
+                        pass
+                _last_up = bool(h2.get("ok"))
+            elif (not _last_up) and up:
+                for cid in list(_chat_ids_notify):
+                    try:
+                        await app.bot.send_message(cid, f"✅ Site BACK online: {SITE_URL}")
+                    except Exception:
+                        pass
+                _last_up = True
+            else:
+                _last_up = up
+        except Exception:
+            log.exception("health_loop")
+        await asyncio.sleep(max(60, HEALTH_INTERVAL))
+
+
+async def post_init(app: Application):
+    asyncio.create_task(health_loop(app))
+    log.info("health loop interval=%ss", HEALTH_INTERVAL)
+
+
+def main():
+    log.info(
+        "starting %s repo=%s site=%s model=%s LOCKED_OWNER=%s",
+        AGENT_NAME,
+        GITHUB_REPO,
+        SITE_URL,
+        OLLAMA_MODEL,
+        OWNER_TG_ID,
+    )
+    ensure_git_remote()
+    app = Application.builder().token(TELEGRAM_BOT_TOKEN).post_init(post_init).build()
+
+    # Layer 1: PTB filter — ibang user di makakarating sa handler
+    owner = filters.User(user_id=OWNER_TG_ID)
+
+    app.add_handler(CommandHandler("start", cmd_start, filters=owner))
+    app.add_handler(CommandHandler("help", cmd_help, filters=owner))
+    app.add_handler(CommandHandler("status", cmd_status, filters=owner))
+    app.add_handler(CommandHandler("url", cmd_url, filters=owner))
+    app.add_handler(CommandHandler("pull", cmd_pull, filters=owner))
+    app.add_handler(CommandHandler("files", cmd_files, filters=owner))
+    app.add_handler(CommandHandler("vercel", cmd_vercel, filters=owner))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & owner, on_text))
+
+    # Layer 2: catch-all — log + silent drop (no reply to strangers)
+    async def _reject_stranger(update: Update, context: ContextTypes.DEFAULT_TYPE):
+        u = update.effective_user
+        if u and u.id != OWNER_TG_ID:
+            log.warning(
+                "DROP stranger id=%s user=@%s",
+                u.id,
+                getattr(u, "username", None),
+            )
+        # walang reply — iwas leak na may bot
+
+    app.add_handler(MessageHandler(filters.ALL, _reject_stranger), group=99)
+
+    app.run_polling(drop_pending_updates=True)
+
+
+if __name__ == "__main__":
+    main()
