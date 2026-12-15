@@ -75,41 +75,57 @@ GITHUB_TOKEN = env("GITHUB_TOKEN", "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")
 # LOCKED — website repo only (NEVER server_api). Agent file may live elsewhere.
 GITHUB_REPO = "sojunjunursal-lang/vercel-upass"
 
+# IRON LOCK — website only. Walang env override papuntang server_api.
+# HARD path — change ONLY this string if clone is elsewhere (must contain vercel-upass in path)
+_VERCEL_UPASS_DIR = "/data/home/vercel-upass"
+
+def _is_server_api_dir(path: Path) -> bool:
+    s = str(path).lower()
+    name = path.name.lower()
+    if name in ("server_api", "server-api"):
+        return True
+    if "server_api" in s and "vercel-upass" not in s:
+        return True
+    # fingerprint: host tools without website frontend
+    if (path / "hostserver.py").exists() and not (path / "index.html").exists() and not (path / "api").is_dir():
+        return True
+    if (path / "tunnel_5557.sh").exists() or (path / "gunicorn_5556.py").exists():
+        return True
+    return False
+
+def _is_vercel_upass_dir(path: Path) -> bool:
+    if not path.is_dir():
+        return False
+    if _is_server_api_dir(path):
+        return False
+    # website signals
+    if (path / "index.html").exists() or (path / "api").is_dir() or (path / "public").is_dir():
+        return True
+    if "vercel-upass" in str(path).lower() and (path / ".git").exists():
+        return True
+    return False
+
 def _resolve_vercel_upass_path() -> Path:
-    """Always vercel-upass clone. Reject server_api / hostserver-only dirs."""
-    candidates = [
-        env("VERCEL_UPASS_PATH"),
-        env("REPO_PATH"),
-        "/data/home/vercel-upass",
-        "/home/sysadmin/vercel-upass",
-        str(Path.home() / "vercel-upass"),
-        "/root/vercel-upass",
-    ]
-    for c in candidates:
-        if not c:
-            continue
-        path = Path(c).expanduser().resolve()
-        s = str(path).lower()
-        name = path.name.lower()
-        # hard reject server_api as the website root
-        if name in ("server_api", "server-api") or s.rstrip("/").endswith("/server_api"):
-            continue
-        if "server_api" in s and "vercel-upass" not in s:
-            continue
-        if not path.is_dir():
-            continue
-        # prefer dirs that look like the website (index/api/public) not flask-only
-        has_web = (path / "index.html").exists() or (path / "api").is_dir() or (path / "public").is_dir()
-        has_git = (path / ".git").exists()
-        host_only = (path / "hostserver.py").exists() and not has_web
-        if host_only:
-            continue
-        if has_web or has_git or "vercel-upass" in s:
+    preferred = Path(_VERCEL_UPASS_DIR).expanduser().resolve()
+    if _is_vercel_upass_dir(preferred):
+        return preferred
+    # scan a few safe locations — never pick server_api
+    for c in (
+        preferred,
+        Path("/data/home/vercel-upass"),
+        Path.home() / "vercel-upass",
+        Path("/home/sysadmin/vercel-upass"),
+        Path("/root/vercel-upass"),
+    ):
+        path = c.expanduser().resolve()
+        if _is_vercel_upass_dir(path):
             return path
-    return Path("/data/home/vercel-upass").expanduser().resolve()
+    # last resort: return preferred even if empty (cmd_files will scream)
+    return preferred
 
 REPO_PATH = _resolve_vercel_upass_path()
 SITE_URL = env("SITE_URL", "https://webbase2.vercel.app")
+
 OLLAMA_URL = env("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 OLLAMA_MODEL = env("OLLAMA_MODEL", "qwen2.5:7b")
 VERCEL_TOKEN = env(
@@ -717,7 +733,38 @@ async def cmd_pull(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_files(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not allowed(update):
         return
-    await update.message.reply_text(f"REPO_PATH={REPO_PATH}\n{GITHUB_REPO}\n\n" + "\n".join(list_repo_files(80))[:3400])
+    if _is_server_api_dir(REPO_PATH) or not _is_vercel_upass_dir(REPO_PATH):
+        await update.message.reply_text(
+            "wrong folder locked out.\n"
+            f"REPO_PATH={REPO_PATH}\n"
+            "expected website clone: /data/home/vercel-upass\n"
+            "with index.html / api/ / public/\n"
+            "not server_api (Lookup.py, tunnel_*.sh, hostserver).\n\n"
+            "fix:\n"
+            "  git clone https://github.com/sojunjunursal-lang/vercel-upass.git /data/home/vercel-upass\n"
+            "then restart agent.py"
+        )
+        return
+    files = list_repo_files(80)
+    head = f"REPO={GITHUB_REPO}\nPATH={REPO_PATH}\n\n"
+    await update.message.reply_text(head + "\n".join(files)[:3400])
+
+
+async def cmd_where(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return
+    code, remote, _ = run_cmd(["git", "remote", "get-url", "origin"])
+    await update.message.reply_text(
+        f"GITHUB_REPO={GITHUB_REPO}\n"
+        f"REPO_PATH={REPO_PATH}\n"
+        f"is_vercel_upass={_is_vercel_upass_dir(REPO_PATH)}\n"
+        f"is_server_api={_is_server_api_dir(REPO_PATH)}\n"
+        f"has index.html={(REPO_PATH / 'index.html').exists()}\n"
+        f"has api/={(REPO_PATH / 'api').is_dir()}\n"
+        f"has hostserver.py={(REPO_PATH / 'hostserver.py').exists()}\n"
+        f"git remote={remote.strip() if code == 0 else 'n/a'}\n"
+        f"SITE_URL={SITE_URL}"
+    )
 
 
 async def cmd_vercel(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1109,6 +1156,7 @@ def main():
     app.add_handler(CommandHandler("url", cmd_url, filters=owner))
     app.add_handler(CommandHandler("pull", cmd_pull, filters=owner))
     app.add_handler(CommandHandler("files", cmd_files, filters=owner))
+    app.add_handler(CommandHandler("where", cmd_where, filters=owner))
     app.add_handler(CommandHandler("vercel", cmd_vercel, filters=owner))
     app.add_handler(CommandHandler("pending", cmd_pending, filters=owner))
     app.add_handler(CommandHandler("clear_pending", cmd_clear_pending, filters=owner))
