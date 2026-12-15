@@ -68,7 +68,7 @@ TELEGRAM_BOT_TOKEN = env(
 # LOCKED — Boss Shin only. Walang ibang ID, kahit may env.
 OWNER_TG_ID = 8621676055
 ALLOWED_IDS = {OWNER_TG_ID}
-GITHUB_TOKEN = env("GITHUB_TOKEN", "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")
+GITHUB_TOKEN = env("GITHUB_TOKEN", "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"
 GITHUB_REPO = env("GITHUB_REPO", "sojunjunursal-lang/vercel-upass")
 SITE_URL = env("SITE_URL", "https://vercel-upass-ndntckh1l-webbase2.vercel.app")  # /url will refresh after deploy
 REPO_PATH = Path(env("REPO_PATH", "/data/home/server_api")).expanduser().resolve()
