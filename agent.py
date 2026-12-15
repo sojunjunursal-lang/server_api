@@ -71,6 +71,8 @@ TELEGRAM_BOT_TOKEN = env(
 OWNER_TG_ID = 8621676055
 ALLOWED_IDS = {OWNER_TG_ID}
 GITHUB_TOKEN = env("GITHUB_TOKEN", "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")
+VERCEL_TOKEN = env("VERCEL_TOKEN", "vcp_8bs0mirZlkP4p3go62RyYuK9CM2hRGWMr1RlfhrR3gGxRNWLab2Ytxxx")
+GIT_BRANCH = env("GIT_BRANCH", "main")
 
 # LOCKED — website repo only (NEVER server_api). Agent file may live elsewhere.
 GITHUB_REPO = "sojunjunursal-lang/vercel-upass"
@@ -126,6 +128,102 @@ def _resolve_vercel_upass_path() -> Path:
 REPO_PATH = _resolve_vercel_upass_path()
 SITE_URL = env("SITE_URL", "https://webbase2.vercel.app")
 
+# ── Live secrets store (Mongo) — set via Telegram, no edit agent.py ─────────
+MONGODB_URI = env(
+    "MONGODB_URI",
+    "mongodb://mongo:zTzhwwoJpJTPyIDKACvdacScCruXLpCF@hayabusa.proxy.rlwy.net:58149/railway",
+)
+SECRETS_COLL = "agent_secrets"
+
+# runtime config (mutable) — loaded from DB on start + /reload_secrets
+CONFIG: dict[str, str] = {
+    "GITHUB_TOKEN": GITHUB_TOKEN,
+    "VERCEL_TOKEN": env("VERCEL_TOKEN", "vcp_8bs0mirZlkP4p3go62RyYuK9CM2hRGWMr1RlfhrR3gGxRNWLab2Ytxxx"),
+    "SITE_URL": SITE_URL,
+    "GIT_BRANCH": env("GIT_BRANCH", "main"),
+}
+
+def _mongo_client():
+    try:
+        from pymongo import MongoClient
+    except ImportError:
+        raise RuntimeError("pip install pymongo")
+    return MongoClient(MONGODB_URI, serverSelectionTimeoutMS=8000)
+
+
+def load_secrets_from_db() -> str:
+    """Load key/values from Mongo → CONFIG + globals used by git/vercel."""
+    global GITHUB_TOKEN, VERCEL_TOKEN, SITE_URL, GIT_BRANCH
+    try:
+        client = _mongo_client()
+        db = client.get_default_database()
+        if db is None:
+            db = client["railway"]
+        cur = db[SECRETS_COLL].find({})
+        n = 0
+        for doc in cur:
+            k = str(doc.get("key") or "").strip().upper()
+            v = str(doc.get("value") or "").strip()
+            if not k or not v:
+                continue
+            CONFIG[k] = v
+            n += 1
+        client.close()
+        GITHUB_TOKEN = CONFIG.get("GITHUB_TOKEN") or GITHUB_TOKEN
+        VERCEL_TOKEN = CONFIG.get("VERCEL_TOKEN") or CONFIG.get("VERCEL_TOKEN", "")
+        if CONFIG.get("VERCEL_TOKEN"):
+            VERCEL_TOKEN = CONFIG["VERCEL_TOKEN"]
+        if CONFIG.get("SITE_URL"):
+            SITE_URL = CONFIG["SITE_URL"]
+        if CONFIG.get("GIT_BRANCH"):
+            GIT_BRANCH = CONFIG["GIT_BRANCH"]
+        # sync module-level if defined
+        return f"loaded {n} secrets from mongo"
+    except Exception as e:
+        return f"mongo secrets skip: {e}"
+
+
+def save_secret(key: str, value: str) -> str:
+    key = key.strip().upper()
+    value = value.strip()
+    if not key or not value:
+        return "need key + value"
+    if key in ("TELEGRAM_BOT_TOKEN",):
+        return "bot token stays in agent.py — skip"
+    try:
+        client = _mongo_client()
+        db = client.get_default_database()
+        if db is None:
+            db = client["railway"]
+        db[SECRETS_COLL].update_one(
+            {"key": key},
+            {"$set": {"key": key, "value": value, "updated": datetime.now(timezone.utc).isoformat()}},
+            upsert=True,
+        )
+        client.close()
+        CONFIG[key] = value
+        global GITHUB_TOKEN, VERCEL_TOKEN, SITE_URL, GIT_BRANCH
+        if key == "GITHUB_TOKEN":
+            GITHUB_TOKEN = value
+        elif key == "VERCEL_TOKEN":
+            VERCEL_TOKEN = value
+        elif key == "SITE_URL":
+            SITE_URL = value
+        elif key == "GIT_BRANCH":
+            GIT_BRANCH = value
+        return f"saved {key} (len={len(value)}) — live na"
+    except Exception as e:
+        return f"save fail: {e}"
+
+
+def mask_secret(v: str) -> str:
+    if not v:
+        return "(empty)"
+    if len(v) <= 8:
+        return "***"
+    return v[:4] + "…" + v[-4:]
+
+
 OLLAMA_URL = env("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 OLLAMA_MODEL = env("OLLAMA_MODEL", "qwen2.5:7b")
 VERCEL_TOKEN = env(
@@ -148,9 +246,12 @@ logging.basicConfig(
 )
 log = logging.getLogger("agent")
 
-if not TELEGRAM_BOT_TOKEN or not GITHUB_TOKEN:
-    print("Token empty — check hardcoded block sa agent.py")
+if not TELEGRAM_BOT_TOKEN:
+    print("TELEGRAM_BOT_TOKEN empty")
     sys.exit(1)
+
+# pull live secrets before anything git-related
+print(load_secrets_from_db())
 
 if not REPO_PATH.is_dir():
     print(f"REPO_PATH wala pa: {REPO_PATH}")
@@ -203,19 +304,40 @@ def run_cmd(args: list[str], cwd: Optional[Path] = None, timeout: int = 120) -> 
         return 1, "", str(e)
 
 
+def _git_token() -> str:
+    return (CONFIG.get("GITHUB_TOKEN") or GITHUB_TOKEN or "").strip()
+
+
 def ensure_git_remote() -> None:
-    """Always origin → sojunjunursal-lang/vercel-upass (never server_api)."""
-    want = f"https://x-access-token:{GITHUB_TOKEN}@github.com/{GITHUB_REPO}.git"
+    """Always origin → vercel-upass with valid token URL."""
+    tok = _git_token()
+    if not tok:
+        log.error("GITHUB_TOKEN empty — /set GITHUB_TOKEN ghp_xxx")
+        return
+    # GitHub accepts x-access-token:TOKEN or oauth2:TOKEN
+    want = f"https://x-access-token:{tok}@github.com/{GITHUB_REPO}.git"
     code, out, _ = run_cmd(["git", "remote", "get-url", "origin"])
     cur = (out or "").strip()
     if code != 0:
         run_cmd(["git", "remote", "add", "origin", want])
         log.info("git remote add → %s", GITHUB_REPO)
         return
-    # force if wrong repo name or missing token
-    if GITHUB_REPO not in cur.replace(".git", "") or GITHUB_TOKEN not in cur:
-        run_cmd(["git", "remote", "set-url", "origin", want])
-        log.warning("git remote fixed → %s (was %s)", GITHUB_REPO, cur[:100])
+    # always refresh token in URL (tokens rotate)
+    run_cmd(["git", "remote", "set-url", "origin", want])
+    if GITHUB_REPO not in cur.replace(".git", ""):
+        log.warning("git remote was wrong repo — forced %s", GITHUB_REPO)
+
+
+def git_clone_if_needed() -> str:
+    if REPO_PATH.is_dir() and ((REPO_PATH / ".git").exists() or (REPO_PATH / "index.html").exists()):
+        return f"repo ok: {REPO_PATH}"
+    tok = _git_token()
+    if not tok:
+        return "no GITHUB_TOKEN — cannot clone"
+    REPO_PATH.parent.mkdir(parents=True, exist_ok=True)
+    url = f"https://x-access-token:{tok}@github.com/{GITHUB_REPO}.git"
+    code, o, e = run_cmd(["git", "clone", url, str(REPO_PATH)], cwd=REPO_PATH.parent, timeout=300)
+    return f"clone exit={code}\n{o}\n{e}"
 
 
 def git_status() -> str:
@@ -225,10 +347,22 @@ def git_status() -> str:
 
 def git_pull() -> str:
     ensure_git_remote()
-    run_cmd(["git", "fetch", "origin", GIT_BRANCH], timeout=180)
-    code, o, e = run_cmd(["git", "pull", "--ff-only", "origin", GIT_BRANCH], timeout=180)
-    return f"exit={code}\n{o}\n{e}".strip()
-
+    if not _git_token():
+        return "GITHUB_TOKEN empty. Sa Telegram:\n/set GITHUB_TOKEN ghp_yourNewToken"
+    br = CONFIG.get("GIT_BRANCH") or GIT_BRANCH or "main"
+    code, o, e = run_cmd(["git", "fetch", "origin", br], timeout=180)
+    if code != 0:
+        msg = (o + e).strip()
+        if "Authentication" in msg or "Invalid username" in msg:
+            return (
+                "git auth fail — token invalid/revoked/expired.\n"
+                "create classic PAT with repo scope, then:\n"
+                "/set GITHUB_TOKEN ghp_xxxx\n"
+                f"detail: {msg[:300]}"
+            )
+        return f"fetch exit={code}\n{msg[:500]}"
+    code2, o2, e2 = run_cmd(["git", "pull", "--ff-only", "origin", br], timeout=180)
+    return f"exit={code2}\n{o2}\n{e2}".strip()
 
 def git_commit_push(message: str) -> str:
     ensure_git_remote()
@@ -664,6 +798,46 @@ async def apply_plan(plan: dict, context: ContextTypes.DEFAULT_TYPE, chat_id: in
                 notes.append(f"screenshot send fail: {e}")
 
     return "\n\n".join(notes)[:4000]
+
+
+
+async def cmd_secrets(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return
+    lines = ["live secrets (masked):"]
+    for k in sorted(CONFIG.keys()):
+        lines.append(f"  {k} = {mask_secret(CONFIG.get(k, ''))}")
+    lines.append("")
+    lines.append("set: /set GITHUB_TOKEN ghp_xxx")
+    lines.append("     /set VERCEL_TOKEN vcp_xxx")
+    lines.append("     /set SITE_URL https://….vercel.app")
+    lines.append("reload: /reload_secrets")
+    await update.message.reply_text("\n".join(lines)[:3500])
+
+
+async def cmd_set(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """ /set KEY value... """
+    if not allowed(update):
+        return
+    text = (update.message.text or "").strip()
+    # /set KEY VALUE (value may have spaces)
+    parts = text.split(None, 2)
+    if len(parts) < 3:
+        await update.message.reply_text("usage: /set GITHUB_TOKEN ghp_xxxx")
+        return
+    key, val = parts[1], parts[2]
+    msg = save_secret(key, val)
+    if key.upper() == "GITHUB_TOKEN":
+        ensure_git_remote()
+    await update.message.reply_text(msg)
+
+
+async def cmd_reload_secrets(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return
+    msg = load_secrets_from_db()
+    ensure_git_remote()
+    await update.message.reply_text(msg + f"\nGITHUB_TOKEN={mask_secret(_git_token())}")
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1144,6 +1318,8 @@ def main():
     )
     if "server_api" in str(REPO_PATH).lower() and "vercel-upass" not in str(REPO_PATH).lower():
         log.error("REFUSING server_api path — clone vercel-upass to /data/home/vercel-upass")
+    print(load_secrets_from_db())
+    print(git_clone_if_needed())
     ensure_git_remote()
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).post_init(post_init).build()
 
@@ -1151,6 +1327,9 @@ def main():
     owner = filters.User(user_id=OWNER_TG_ID)
 
     app.add_handler(CommandHandler("start", cmd_start, filters=owner))
+    app.add_handler(CommandHandler("secrets", cmd_secrets, filters=owner))
+    app.add_handler(CommandHandler("set", cmd_set, filters=owner))
+    app.add_handler(CommandHandler("reload_secrets", cmd_reload_secrets, filters=owner))
     app.add_handler(CommandHandler("help", cmd_help, filters=owner))
     app.add_handler(CommandHandler("status", cmd_status, filters=owner))
     app.add_handler(CommandHandler("url", cmd_url, filters=owner))
