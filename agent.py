@@ -71,9 +71,45 @@ TELEGRAM_BOT_TOKEN = env(
 OWNER_TG_ID = 8621676055
 ALLOWED_IDS = {OWNER_TG_ID}
 GITHUB_TOKEN = env("GITHUB_TOKEN", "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")
-GITHUB_REPO = env("GITHUB_REPO", "sojunjunursal-lang/vercel-upass")
-SITE_URL = env("SITE_URL", "https://vercel-upass.vercel.app")  # /url will refresh after deploy
-REPO_PATH = Path(env("REPO_PATH", "/data/home/vercel-upass")).expanduser().resolve()
+
+# LOCKED — website repo only (NEVER server_api). Agent file may live elsewhere.
+GITHUB_REPO = "sojunjunursal-lang/vercel-upass"
+
+def _resolve_vercel_upass_path() -> Path:
+    """Always vercel-upass clone. Reject server_api / hostserver-only dirs."""
+    candidates = [
+        env("VERCEL_UPASS_PATH"),
+        env("REPO_PATH"),
+        "/data/home/vercel-upass",
+        "/home/sysadmin/vercel-upass",
+        str(Path.home() / "vercel-upass"),
+        "/root/vercel-upass",
+    ]
+    for c in candidates:
+        if not c:
+            continue
+        path = Path(c).expanduser().resolve()
+        s = str(path).lower()
+        name = path.name.lower()
+        # hard reject server_api as the website root
+        if name in ("server_api", "server-api") or s.rstrip("/").endswith("/server_api"):
+            continue
+        if "server_api" in s and "vercel-upass" not in s:
+            continue
+        if not path.is_dir():
+            continue
+        # prefer dirs that look like the website (index/api/public) not flask-only
+        has_web = (path / "index.html").exists() or (path / "api").is_dir() or (path / "public").is_dir()
+        has_git = (path / ".git").exists()
+        host_only = (path / "hostserver.py").exists() and not has_web
+        if host_only:
+            continue
+        if has_web or has_git or "vercel-upass" in s:
+            return path
+    return Path("/data/home/vercel-upass").expanduser().resolve()
+
+REPO_PATH = _resolve_vercel_upass_path()
+SITE_URL = env("SITE_URL", "https://webbase2.vercel.app")
 OLLAMA_URL = env("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 OLLAMA_MODEL = env("OLLAMA_MODEL", "qwen2.5:7b")
 VERCEL_TOKEN = env(
@@ -152,26 +188,18 @@ def run_cmd(args: list[str], cwd: Optional[Path] = None, timeout: int = 120) -> 
 
 
 def ensure_git_remote() -> None:
+    """Always origin → sojunjunursal-lang/vercel-upass (never server_api)."""
+    want = f"https://x-access-token:{GITHUB_TOKEN}@github.com/{GITHUB_REPO}.git"
     code, out, _ = run_cmd(["git", "remote", "get-url", "origin"])
+    cur = (out or "").strip()
     if code != 0:
-        url = f"https://x-access-token:{GITHUB_TOKEN}@github.com/{GITHUB_REPO}.git"
-        run_cmd(["git", "remote", "add", "origin", url])
+        run_cmd(["git", "remote", "add", "origin", want])
+        log.info("git remote add → %s", GITHUB_REPO)
         return
-    url = out.strip()
-    if "github.com" in url and GITHUB_TOKEN not in url:
-        if url.startswith("git@"):
-            m = re.search(r"github\.com[:/](.+?)(?:\.git)?$", url)
-            path = m.group(1) if m else GITHUB_REPO
-            new = f"https://x-access-token:{GITHUB_TOKEN}@github.com/{path}.git"
-        elif url.startswith("https://"):
-            new = re.sub(
-                r"https://([^@]+@)?github\.com/",
-                f"https://x-access-token:{GITHUB_TOKEN}@github.com/",
-                url,
-            )
-        else:
-            new = f"https://x-access-token:{GITHUB_TOKEN}@github.com/{GITHUB_REPO}.git"
-        run_cmd(["git", "remote", "set-url", "origin", new])
+    # force if wrong repo name or missing token
+    if GITHUB_REPO not in cur.replace(".git", "") or GITHUB_TOKEN not in cur:
+        run_cmd(["git", "remote", "set-url", "origin", want])
+        log.warning("git remote fixed → %s (was %s)", GITHUB_REPO, cur[:100])
 
 
 def git_status() -> str:
@@ -630,6 +658,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"yo. {AGENT_NAME} here — locked to you only.\n"
         f"site: {SITE_URL}\n"
         f"repo: {GITHUB_REPO}\n"
+        f"path: {REPO_PATH}\n"
         f"brain: {OLLAMA_MODEL}\n\n"
         "cmds: /status · /url · /pending · /clear_pending · /pull · /files · /vercel · /help\n\n"
         "i wait for orders. url only → /url. ship → sabihin explicit i-push.\n"
@@ -688,7 +717,7 @@ async def cmd_pull(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_files(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not allowed(update):
         return
-    await update.message.reply_text("Files:\n" + "\n".join(list_repo_files(80))[:3500])
+    await update.message.reply_text(f"REPO_PATH={REPO_PATH}\n{GITHUB_REPO}\n\n" + "\n".join(list_repo_files(80))[:3400])
 
 
 async def cmd_vercel(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1058,13 +1087,16 @@ async def post_init(app: Application):
 
 def main():
     log.info(
-        "starting %s repo=%s site=%s model=%s LOCKED_OWNER=%s",
+        "starting %s GITHUB_REPO=%s REPO_PATH=%s site=%s model=%s OWNER=%s",
         AGENT_NAME,
         GITHUB_REPO,
+        REPO_PATH,
         SITE_URL,
         OLLAMA_MODEL,
         OWNER_TG_ID,
     )
+    if "server_api" in str(REPO_PATH).lower() and "vercel-upass" not in str(REPO_PATH).lower():
+        log.error("REFUSING server_api path — clone vercel-upass to /data/home/vercel-upass")
     ensure_git_remote()
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).post_init(post_init).build()
 
