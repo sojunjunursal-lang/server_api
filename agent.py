@@ -26,6 +26,8 @@ import subprocess
 import sys
 import time
 import traceback
+import zipfile
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -68,17 +70,17 @@ TELEGRAM_BOT_TOKEN = env(
 # LOCKED — Boss Shin only. Walang ibang ID, kahit may env.
 OWNER_TG_ID = 8621676055
 ALLOWED_IDS = {OWNER_TG_ID}
-GITHUB_TOKEN = env("GITHUB_TOKEN", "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"
+GITHUB_TOKEN = env("GITHUB_TOKEN", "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")
 GITHUB_REPO = env("GITHUB_REPO", "sojunjunursal-lang/vercel-upass")
-SITE_URL = env("SITE_URL", "https://vercel-upass-ndntckh1l-webbase2.vercel.app")  # /url will refresh after deploy
-REPO_PATH = Path(env("REPO_PATH", "/data/home/server_api")).expanduser().resolve()
+SITE_URL = env("SITE_URL", "https://vercel-upass.vercel.app")  # /url will refresh after deploy
+REPO_PATH = Path(env("REPO_PATH", "/data/home/vercel-upass")).expanduser().resolve()
 OLLAMA_URL = env("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 OLLAMA_MODEL = env("OLLAMA_MODEL", "qwen2.5:7b")
 VERCEL_TOKEN = env(
     "VERCEL_TOKEN",
-    "vcp_3vZFkRi5euMhOGwEJR3I5ueJ2Zz7RDczk4beV1MSi7J6dabbg92bSsTz",
+    "vcp_8bs0mirZlkP4p3go62RyYuK9CM2hRGWMr1RlfhrR3gGxRNWLab2Ytxxx",
 )
-VERCEL_PROJECT_ID = env("VERCEL_PROJECT_ID", "prj_PKyEKCfgHoUaBGvebfY68nmexa9r")
+VERCEL_PROJECT_ID = env("VERCEL_PROJECT_ID", "")
 VERCEL_TEAM_ID = env("VERCEL_TEAM_ID", "")
 HEALTH_INTERVAL = int(env("HEALTH_INTERVAL_SEC") or "120")
 GIT_BRANCH = env("GIT_BRANCH", "main")
@@ -107,6 +109,13 @@ SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
 
 _last_up: Optional[bool] = None
 _chat_ids_notify: set[int] = {OWNER_TG_ID}
+# staged uploads — wait for boss order before touching repo
+PENDING_UPLOADS: dict[int, list[dict]] = {}
+INBOX_DIR = Path(env("AGENT_INBOX", str(Path.home() / "agent_inbox")))
+try:
+    INBOX_DIR.mkdir(parents=True, exist_ok=True)
+except Exception:
+    pass
 
 
 def allowed(update: Update) -> bool:
@@ -236,25 +245,35 @@ def write_file(rel: str, content: str) -> str:
     return f"OK wrote {rel} ({len(content)} bytes)"
 
 
-SYSTEM_PROMPT = f"""Ikaw si {AGENT_NAME}, AI agent ni Boss Shin.
-Tono: Tagalog, tropa, diretso.
-Focus: website repo {GITHUB_REPO}, live site {SITE_URL}.
-Huwag mag-hardcode ng tokens. Huwag i-edit ang .env.
-Pag may file edit, may JSON block sa dulo:
+SYSTEM_PROMPT = f"""Ikaw si {AGENT_NAME} — personal AI agent ni Boss Shin.
+Tono: Gen Z Tagalog. Chill, short, no corporate.
+Gaya ng: bet, wait lang, locked in, say less, fr, gotchu.
+Hindi over-eager. WAIT FOR ORDERS. Walang kusang deploy/push/edit.
+
+HARD RULES:
+1) Default = chat only: edits=[], push=false, check_site=false, actions=[].
+2) URL request ("bagong url", "latest url", /url) = actions:["fetch_url"] ONLY.
+   WALANG edits, WALANG push, WALANG git. URL lang.
+3) Edit/push/deploy ONLY kung explicit: "ayusin mo", "i-edit", "i-push", "i-deploy", "commit mo".
+4) Never touch .env / secrets.
+5) Max {MAX_EDIT_FILES} files.
+6) Repo {GITHUB_REPO} · live {SITE_URL}
+
+JSON sa dulo pag may action:
 
 ```json
 {{
-  "reply": "maikling mensahe (Tagalog)",
-  "edits": [{{"path": "file.ext", "content": "buong file content"}}],
-  "commit_message": "msg o null",
-  "push": true,
-  "check_site": true,
+  "reply": "short genz tagalog",
+  "edits": [],
+  "commit_message": null,
+  "push": false,
+  "check_site": false,
   "actions": []
 }}
 ```
 
-actions optional: git_pull, git_status, list_files, fetch_url
-edits = buong file, max {MAX_EDIT_FILES}. Chat lang = edits=[], push=false.
+actions: fetch_url | git_status | list_files | git_pull
+push true ONLY with edits AND explicit push/deploy order from boss.
 """
 
 
@@ -519,9 +538,16 @@ async def check_site(screenshot: bool = True) -> dict[str, Any]:
     return result
 
 
-async def apply_plan(plan: dict, context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> str:
+async def apply_plan(plan: dict, context: ContextTypes.DEFAULT_TYPE, chat_id: int, user_text: str = "") -> str:
     notes: list[str] = []
     notes.append(plan.get("reply") or "OK.")
+
+    acts = [str(a).lower().strip() for a in (plan.get("actions") or [])]
+    url_only = bool(acts) and all(a in ("fetch_url", "get_url", "vercel_url") for a in acts)
+    if url_only:
+        plan["edits"] = []
+        plan["push"] = False
+        plan["check_site"] = False
 
     for act in plan.get("actions") or []:
         a = str(act).lower().strip()
@@ -557,24 +583,23 @@ async def apply_plan(plan: dict, context: ContextTypes.DEFAULT_TYPE, chat_id: in
     if written:
         notes.append("writes:\n" + "\n".join(written))
 
-    do_push = bool(plan.get("push")) and bool(written)
+    # never push unless boss explicitly ordered push/deploy
+    ut = (user_text or "").lower()
+    explicit_push = any(
+        k in ut
+        for k in (
+            "i-push", "ipush", "push mo", "i-deploy", "ideploy", "deploy mo",
+            "i-commit", "commit mo", "push natin", "deploy natin", "ship mo",
+            "push to github", "git push",
+        )
+    )
+    do_push = bool(plan.get("push")) and bool(written) and explicit_push
+    if bool(plan.get("push")) and bool(written) and not explicit_push:
+        notes.append('held the push — sabihin "i-push" / "i-deploy" kung ship na. say less.')
     if do_push:
         msg = plan.get("commit_message") or f"agent: update {datetime.now().strftime('%Y-%m-%d %H:%M')}"
         notes.append("git:\n" + git_commit_push(str(msg)[:180]))
-        # GitHub push → Vercel auto redeploy → kunin bagong URL
-        notes.append("Vercel auto-deploy… kinukuha ang latest URL…")
-        await asyncio.sleep(12)
-        try:
-            info = await fetch_latest_vercel_url(wait_ready=True, max_wait_sec=120)
-            notes.append(
-                "New URL:\n"
-                f"  active: {info.get('active_site_url') or SITE_URL}\n"
-                f"  deploy: {info.get('url')}\n"
-                f"  production: {info.get('production_url') or 'n/a'}\n"
-                f"  state: {info.get('state')}"
-            )
-        except Exception as e:
-            notes.append(f"URL fetch fail: {e}")
+        notes.append("pushed. vercel redeploys alone — /url later for the link.")
 
     if plan.get("check_site") or do_push:
         health = await check_site(screenshot=True)
@@ -602,18 +627,13 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     _chat_ids_notify.add(update.effective_chat.id)
     await update.message.reply_text(
-        f"Oy Boss. Ako si {AGENT_NAME}.\n"
-        f"Site: {SITE_URL}\n"
-        f"Repo: {GITHUB_REPO}\n"
-        f"Model: {OLLAMA_MODEL}\n\n"
-        "Commands:\n"
-        "/status — health + screenshot\n"
-        "/url — kunin ang bagong Vercel URL\n"
-        "/pull — git pull\n"
-        "/files — list files\n"
-        "/vercel — deployments list\n"
-        "/help — help\n\n"
-        "Chat ka lang: paayos URL, gawan ng page, etc."
+        f"yo. {AGENT_NAME} here — locked to you only.\n"
+        f"site: {SITE_URL}\n"
+        f"repo: {GITHUB_REPO}\n"
+        f"brain: {OLLAMA_MODEL}\n\n"
+        "cmds: /status · /url · /pending · /clear_pending · /pull · /files · /vercel · /help\n\n"
+        "i wait for orders. url only → /url. ship → sabihin explicit i-push.\n"
+        "no random deploys, fr."
     )
 
 
@@ -632,7 +652,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not allowed(update):
         return
-    await update.message.reply_text("Checking site…")
+    await update.message.reply_text("checking site rn…")
     h = await check_site(screenshot=True)
     await update.message.reply_text(
         f"URL: {h['url']}\nOK: {h['ok']}\nHTTP: {h['status']}\n"
@@ -647,7 +667,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_url(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not allowed(update):
         return
-    await update.message.reply_text("Kinukuha ang bagong Vercel URL…")
+    await update.message.reply_text("bet, grabbing latest url… wait lang")
     info = await fetch_latest_vercel_url(wait_ready=True, max_wait_sec=90)
     await update.message.reply_text(
         f"Active SITE_URL (health checks):\n{SITE_URL}\n\n"
@@ -674,8 +694,224 @@ async def cmd_files(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_vercel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not allowed(update):
         return
-    await update.message.reply_text("Kinukuha ang Vercel info…")
+    await update.message.reply_text("pulling vercel info…")
     await update.message.reply_text((await vercel_status())[:3500])
+
+
+
+def _pending_for(uid: int) -> list:
+    return PENDING_UPLOADS.setdefault(uid, [])
+
+
+def _list_pending(uid: int) -> str:
+    items = _pending_for(uid)
+    if not items:
+        return "(walang pending file)"
+    lines = []
+    for i, it in enumerate(items, 1):
+        lines.append(f"{i}. {it.get('name')} ({it.get('size', 0)} bytes) → {it.get('path')}")
+    return "\n".join(lines)
+
+
+async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Receive file → stage only → ASK what to do. No repo write yet."""
+    if not allowed(update):
+        return
+    msg = update.message
+    if not msg or not msg.document:
+        return
+    doc = msg.document
+    uid = update.effective_user.id
+    _chat_ids_notify.add(update.effective_chat.id)
+
+    name = doc.file_name or f"file_{doc.file_id[:8]}"
+    # safety: size cap 40MB
+    if doc.file_size and doc.file_size > 40 * 1024 * 1024:
+        await msg.reply_text("file too big fr (max ~40MB).")
+        return
+
+    await msg.reply_text(f"got the file `{name}` — downloading…")
+    try:
+        tg_file = await context.bot.get_file(doc.file_id)
+        safe = "".join(c if c.isalnum() or c in "._-+" else "_" for c in name)[:180]
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        dest = INBOX_DIR / f"{stamp}_{safe}"
+        await tg_file.download_to_drive(custom_path=str(dest))
+    except Exception as e:
+        await msg.reply_text(f"download fail: {e}")
+        return
+
+    entry = {
+        "name": name,
+        "path": str(dest),
+        "size": dest.stat().st_size if dest.exists() else 0,
+        "is_zip": name.lower().endswith(".zip"),
+    }
+    _pending_for(uid).append(entry)
+
+    tip = (
+        f"locked in. staged:\n`{name}`\n\n"
+        f"pending files:\n{_list_pending(uid)}\n\n"
+        "ano gagawin dito? wait for your order — di ko gagalawin ang repo hangga't di ka nagsabi.\n\n"
+        "examples:\n"
+        "• ilagay bilang `public/app.js`\n"
+        "• replace `hostserver.py` (VPS path / repo path)\n"
+        "• extract zip into repo root\n"
+        "• extract zip, replace `api/auth.js` and `api/_security.js`\n"
+        "• clear pending\n"
+        "• after place: sabihin `i-push` kung i-ship sa github\n"
+    )
+    await msg.reply_text(tip)
+
+
+async def cmd_pending(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return
+    uid = update.effective_user.id
+    await update.message.reply_text("pending:\n" + _list_pending(uid))
+
+
+async def cmd_clear_pending(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not allowed(update):
+        return
+    uid = update.effective_user.id
+    items = PENDING_UPLOADS.pop(uid, [])
+    for it in items:
+        try:
+            Path(it["path"]).unlink(missing_ok=True)
+        except Exception:
+            pass
+    await update.message.reply_text("pending cleared. clean slate.")
+
+
+def _safe_repo_dest(rel: str) -> Optional[Path]:
+    rel = rel.strip().lstrip("./")
+    if not rel or ".." in rel.split("/"):
+        return None
+    low = rel.lower()
+    if any(x in low for x in (".env", "id_rsa", ".pem", "credentials")):
+        return None
+    dest = (REPO_PATH / rel).resolve()
+    if not str(dest).startswith(str(REPO_PATH)):
+        return None
+    return dest
+
+
+def apply_upload_order(uid: int, order: str) -> str:
+    """Place staged files into repo per boss order. No git push here."""
+    items = list(_pending_for(uid))
+    if not items:
+        return "walang pending file. send file muna."
+
+    low = order.lower().strip()
+    if low in ("clear", "clear pending", "cancel", "discard"):
+        PENDING_UPLOADS.pop(uid, None)
+        return "pending discarded. say less."
+
+    notes: list[str] = []
+
+    # extract zip into repo root or subfolder
+    if "extract" in low or "unzip" in low:
+        zips = [it for it in items if it.get("is_zip")]
+        if not zips:
+            return "no zip in pending."
+        # optional subdir: extract to public/ etc
+        sub = ""
+        for token in order.replace("`", " ").split():
+            if "/" in token and not token.endswith(".zip"):
+                sub = token.strip().strip("`")
+                break
+        base = REPO_PATH if not sub else _safe_repo_dest(sub)
+        if base is None:
+            return "bad extract path."
+        base.mkdir(parents=True, exist_ok=True)
+        for it in zips:
+            try:
+                with zipfile.ZipFile(it["path"], "r") as zf:
+                    # prevent zip slip
+                    for info in zf.infolist():
+                        target = (base / info.filename).resolve()
+                        if not str(target).startswith(str(base.resolve())):
+                            continue
+                        if info.is_dir():
+                            target.mkdir(parents=True, exist_ok=True)
+                        else:
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            with zf.open(info) as src, open(target, "wb") as out:
+                                shutil.copyfileobj(src, out)
+                notes.append(f"extracted {it['name']} → {base.relative_to(REPO_PATH) if base != REPO_PATH else '.'}")
+            except Exception as e:
+                notes.append(f"extract fail {it['name']}: {e}")
+        notes.append("files placed. repo updated locally. walang push unless you say i-push.")
+        return "\n".join(notes)
+
+    # replace / ilagay bilang path
+    # patterns: "ilagay bilang public/app.js", "replace api/auth.js", "as hostserver.py"
+    import re as _re
+    paths = _re.findall(r"[`\"']?([\w./\-]+\.[\w]+)[`\"']?", order)
+    # also backtick paths
+    if not paths:
+        # try "sa public/app.js"
+        m = _re.search(r"(?:bilang|as|sa|to|into|replace)\s+[`]?([\w./\-]+)", order, _re.I)
+        if m:
+            paths = [m.group(1)]
+
+    if paths and len(items) == 1 and not items[0].get("is_zip"):
+        rel = paths[-1]
+        dest = _safe_repo_dest(rel)
+        if not dest:
+            return f"blocked path: {rel}"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        # delete old then copy new
+        if dest.exists():
+            dest.unlink()
+            notes.append(f"deleted old `{rel}`")
+        shutil.copy2(items[0]["path"], dest)
+        notes.append(f"placed `{items[0]['name']}` → `{rel}`")
+        notes.append("local repo updated. no github push yet — say i-push if ship.")
+        return "\n".join(notes)
+
+    # multi-file: match by filename
+    if paths:
+        used = set()
+        for rel in paths:
+            dest = _safe_repo_dest(rel)
+            if not dest:
+                notes.append(f"skip bad path {rel}")
+                continue
+            base = Path(rel).name.lower()
+            match = None
+            for it in items:
+                if it["path"] in used:
+                    continue
+                if Path(it["name"]).name.lower() == base or base in it["name"].lower():
+                    match = it
+                    break
+            if not match and len(items) == 1 and len(paths) == 1:
+                match = items[0]
+            if not match:
+                notes.append(f"no staged file matched for {rel}")
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.exists():
+                dest.unlink()
+                notes.append(f"deleted old `{rel}`")
+            shutil.copy2(match["path"], dest)
+            used.add(match["path"])
+            notes.append(f"placed `{match['name']}` → `{rel}`")
+        if notes:
+            notes.append("local only. i-push when you want github/vercel.")
+            return "\n".join(notes)
+
+    return (
+        "di ko sure yung target path.\n"
+        "sabihin example:\n"
+        "• ilagay bilang public/app.js\n"
+        "• replace api/auth.js\n"
+        "• extract zip into repo\n"
+        f"pending:\n{_list_pending(uid)}"
+    )
+
 
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -687,6 +923,34 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text.strip()
     if not text:
         return
+
+    uid = update.effective_user.id
+    low0 = text.lower().strip()
+
+    # if may pending upload at orders about it → handle without random LLM deploy
+    if _pending_for(uid) and any(
+        k in low0
+        for k in (
+            "ilagay", "replace", "extract", "unzip", "sa ", "bilang", "as ",
+            "clear pending", "discard", "pending", "i-push", "ipush",
+            "deploy", "commit", "lagay", "update repo", "sa repo",
+        )
+    ):
+        # place files first if path/extract order
+        if any(k in low0 for k in ("ilagay", "replace", "extract", "unzip", "bilang", "lagay", "sa repo", "update repo")):
+            result = apply_upload_order(uid, text)
+            await update.message.reply_text(result[:3500])
+            # push only if explicit in same message
+            if any(k in low0 for k in ("i-push", "ipush", "i-deploy", "git push", "ship mo")):
+                msg = f"agent: inbox apply {datetime.now().strftime('%Y-%m-%d %H:%M')}"
+                await update.message.reply_text(git_commit_push(msg)[:2000])
+            return
+        if low0 in ("pending", "/pending", "ano pending"):
+            await update.message.reply_text("pending:\n" + _list_pending(uid))
+            return
+        if "clear" in low0 and "pending" in low0:
+            await cmd_clear_pending(update, context)
+            return
 
     # shortcut natural language for URL
     low = text.lower()
@@ -707,14 +971,28 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     await update.message.chat.send_action("typing")
-    await update.message.reply_text("Sige, tinitingnan ko…")
+    await update.message.reply_text("gotchu, one sec…")
     try:
+        low2 = text.lower()
+        # pure URL ask → no LLM, no github
+        _url_keys = (
+            "new url", "bagong url", "anong url", "ano url", "kunin url",
+            "get url", "live url", "vercel url", "latest url", "newest url",
+            "current url", "deploy url",
+        )
+        _edit_keys = ("edit", "push", "deploy mo", "ayusin", "gawan", "i-push", "i-deploy")
+        if any(x in low2 for x in _url_keys) and not any(x in low2 for x in _edit_keys):
+            await cmd_url(update, context)
+            return
+
         ctx = build_context_for_task(text)
         raw = await ollama_chat(text, extra_context=ctx)
         plan = extract_json_plan(raw)
         if not plan.get("edits"):
             plan["push"] = False
-        result = await apply_plan(plan, context, update.effective_chat.id)
+        if not any(k in low2 for k in ("push", "deploy", "commit", "ship")):
+            plan["push"] = False
+        result = await apply_plan(plan, context, update.effective_chat.id, user_text=text)
         await update.message.reply_text(result[:4000])
     except Exception as e:
         log.exception("on_text")
@@ -800,6 +1078,9 @@ def main():
     app.add_handler(CommandHandler("pull", cmd_pull, filters=owner))
     app.add_handler(CommandHandler("files", cmd_files, filters=owner))
     app.add_handler(CommandHandler("vercel", cmd_vercel, filters=owner))
+    app.add_handler(CommandHandler("pending", cmd_pending, filters=owner))
+    app.add_handler(CommandHandler("clear_pending", cmd_clear_pending, filters=owner))
+    app.add_handler(MessageHandler(filters.Document.ALL & owner, on_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & owner, on_text))
 
     # Layer 2: catch-all — log + silent drop (no reply to strangers)
