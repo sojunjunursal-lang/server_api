@@ -565,7 +565,7 @@ class GameConnection(BaseConnection):
             self.android_id = ""
             self.advertising_id = ""
         self.channel = 'and_usa'
-        self.client_version = '2.2.23.1235.1'
+        self.client_version = '2.2.38.1258.3'
         self.account_id = 0
         self.session_key = ''
         self.zone_id = 0
