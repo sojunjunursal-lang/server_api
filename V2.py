@@ -29,7 +29,7 @@ AES_IV      = b'\x00' * 16
 SERVER_HOST = 'login.ml.youngjoygame.com'
 SERVER_PORT = 30021
 
-CLIENT_VERSION = '2.2.23.1235.1'
+CLIENT_VERSION = '2.2.38.1258.3'
 CHANNEL = 'and_usa'
 LANGUAGE = 'en'
 
