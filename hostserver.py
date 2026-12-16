@@ -2016,6 +2016,8 @@ def _enrich_login_payload(payload, status_code=None, attempts_used=None):
     return out
 
 
+@app.route('/api/login', methods=['POST'])
+@app.route('/login', methods=['POST'])
 def api_login():
     d = request.get_json(force=True, silent=True) or {}
     if not d or not d.get('account') or not d.get('password'):
