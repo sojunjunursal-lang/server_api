@@ -2142,7 +2142,7 @@ def _load_v2():
 
 @app.route('/api/lookup', methods=['POST'])
 def api_lookup():
-    """Lookup player by id + zone using Lookup.py (game protocol, not email login)."""
+    """Lookup player by id + zone via Lookup.py game protocol."""
     d = request.get_json(force=True, silent=True) or {}
     player_id = str(d.get('player_id') or d.get('id') or d.get('role_id') or '').strip()
     zone = str(d.get('zone') or d.get('zone_id') or d.get('server') or '').strip()
@@ -2159,11 +2159,10 @@ def api_lookup():
     if Lookup is None:
         return jsonify({
             'ok': False, 'error': 'no_lookup',
-            'reason': 'Lookup.py / sdp.py missing beside hostserver.py (or import error — check zstandard/pycryptodome)',
+            'reason': 'Lookup.py / sdp.py missing beside hostserver.py (or import error)',
         }), 500
 
     models = list(getattr(Lookup, 'DEVICE_MODELS', []) or [])
-    # REAL device ids from Lookup.py — random UUID tokens almost always LOGIN_FAILED
     candidates = []
     try:
         if hasattr(Lookup, 'load_device_ids'):
@@ -2172,19 +2171,75 @@ def api_lookup():
         print(f"  [api/lookup] load_device_ids: {e}", flush=True)
     if not candidates:
         candidates = list(getattr(Lookup, 'DEVICE_IDS', []) or [])
-    # shuffle so we don't pin one bad id
     random.shuffle(candidates)
-    # keep a few random fallbacks last (rarely work)
-    for _ in range(2):
-        candidates.append('and_' + uuid.uuid4().hex + '-' + uuid.uuid4().hex[:8] + '-' + uuid.uuid4().hex[:12])
-    candidates = candidates[:12]
+    # no fake UUIDs — those almost always LOGIN_FAILED and waste tries
+    candidates = [c for c in candidates if c and str(c).startswith(('and_', 'ios_'))][:20]
+    if not candidates:
+        return jsonify({
+            'ok': False, 'error': 'no_device',
+            'reason': 'Walang valid device id list sa Lookup.py (load_device_ids empty).',
+        }), 500
+
+    def _info_from_role_dict(role):
+        if not isinstance(role, dict):
+            return None
+        # Prefer full extract if possible
+        try:
+            info = Lookup.extract_player_data({0: [{0: role_i, 1: zone_i, 2: ''}]}, role)
+            if info:
+                return info
+        except Exception:
+            pass
+        nick = role.get(2) or role.get('nickname')
+        level = role.get(3) or role.get('level')
+        if nick is None and level is None and not role:
+            return None
+        return {
+            'role_id': role_i,
+            'zone_id': zone_i,
+            'nickname': nick if nick is not None else '—',
+            'level': level if level is not None else '—',
+            'current_rank': '—',
+            'skin_count': role.get(83) if 83 in role else '—',
+            'hero_count': role.get(9) if 9 in role else '—',
+            'collector_point': None,
+            'collector_tier': None,
+        }
+
+    def _info_from_lookup_res(result):
+        if not result:
+            return None
+        try:
+            info = Lookup.extract_player_data(result)
+            if info:
+                return info
+        except Exception as e:
+            print(f"  [api/lookup] extract err {e}", flush=True)
+        try:
+            # raw shape result[0][0]
+            row = result[0][0] if result.get(0) and len(result[0]) else None
+            if isinstance(row, dict):
+                return {
+                    'role_id': row.get(0, role_i),
+                    'zone_id': row.get(1, zone_i),
+                    'nickname': row.get(2, '—'),
+                    'level': row.get(3, '—'),
+                    'current_rank': getattr(Lookup, 'map_rank', lambda x: '—')(row.get(8)) if row.get(8) is not None else '—',
+                    'skin_count': row.get(83, '—'),
+                    'hero_count': row.get(4, '—'),
+                    'collector_point': (row.get(136) or {}).get(9) if isinstance(row.get(136), dict) else None,
+                    'collector_tier': None,
+                }
+        except Exception:
+            pass
+        return None
+
     last_err = 'login_failed'
     for attempt, device_id in enumerate(candidates):
         model = random.choice(models) if models else None
         conn = None
         try:
             conn = Lookup.GameConnection(device_id=device_id, device_model=model)
-            # manual steps — clearer errors than context manager
             try:
                 conn.connect()
             except Exception as e:
@@ -2193,7 +2248,7 @@ def api_lookup():
                 continue
             if not conn.login_to_login_server():
                 last_err = 'LOGIN_FAILED'
-                print(f"  [api/lookup] try{attempt} LOGIN_FAILED device={device_id[:20]}", flush=True)
+                print(f"  [api/lookup] try{attempt} LOGIN_FAILED device={str(device_id)[:28]}", flush=True)
                 try:
                     conn.cleanup()
                 except Exception:
@@ -2201,7 +2256,6 @@ def api_lookup():
                 continue
             if not conn.get_game_server():
                 last_err = 'SERVER_SELECTION_FAILED'
-                print(f"  [api/lookup] try{attempt} no game server", flush=True)
                 try:
                     conn.cleanup()
                 except Exception:
@@ -2209,7 +2263,6 @@ def api_lookup():
                 continue
             if not conn.connect_to_game_server():
                 last_err = 'GS_CONNECT_FAILED'
-                print(f"  [api/lookup] try{attempt} gs connect fail", flush=True)
                 try:
                     conn.cleanup()
                 except Exception:
@@ -2217,55 +2270,52 @@ def api_lookup():
                 continue
 
             info = None
-            # preferred: role info by id+zone
+            # 1) lookup_player by id (primary)
             try:
-                role = conn.get_role_info(role_i, zone_i)
-                if role is not None:
-                    try:
-                        info = Lookup.extract_player_data({0: [{0: role_i, 1: zone_i, 2: ''}]}, role)
-                    except Exception:
-                        # raw role payload
-                        info = {
-                            'role_id': role_i,
-                            'zone_id': zone_i,
-                            'role_raw_keys': list(role.keys()) if isinstance(role, dict) else str(type(role)),
-                        }
-                        if isinstance(role, dict):
-                            # common field guesses
-                            for k, label in [(2, 'nickname'), (3, 'level'), (4, 'exp')]:
-                                if k in role and label not in info:
-                                    info[label] = role[k]
+                result = conn.lookup_player(str(role_i), search_type='id', server_filter=zone_i)
+                info = _info_from_lookup_res(result)
+                if info:
+                    print(f"  [api/lookup] lookup_player OK {role_i}/{zone_i}", flush=True)
             except Exception as e:
-                print(f"  [api/lookup] get_role_info err {e}", flush=True)
+                print(f"  [api/lookup] lookup_player err {e}", flush=True)
 
+            # 2) get_role_info
             if not info:
                 try:
-                    result = conn.lookup_player(str(role_i), search_type='id', server_filter=zone_i)
-                    if result:
-                        try:
-                            info = Lookup.extract_player_data(result)
-                        except Exception:
-                            info = {'lookup_raw': str(result)[:800]}
+                    role = conn.get_role_info(role_i, zone_i)
+                    info = _info_from_role_dict(role) if role is not None else None
+                    if info:
+                        print(f"  [api/lookup] get_role_info OK {role_i}/{zone_i}", flush=True)
                 except Exception as e:
-                    print(f"  [api/lookup] lookup_player err {e}", flush=True)
+                    print(f"  [api/lookup] get_role_info err {e}", flush=True)
 
             try:
                 conn.cleanup()
             except Exception:
                 pass
 
-            if not info:
-                return jsonify({
-                    'ok': False, 'error': 'not_found',
-                    'reason': f'Walang player data para sa {player_id}/{zone}',
-                    'player_id': player_id, 'zone': zone,
-                }), 200
+            if info:
+                # normalize simple fields for website
+                simple = {
+                    'ok': True,
+                    'status': 'ok',
+                    'player_id': player_id,
+                    'zone': zone,
+                    'info': info,
+                    'nickname': info.get('nickname'),
+                    'level': info.get('level'),
+                    'rank': info.get('current_rank') or info.get('rank'),
+                    'skin_count': info.get('skin_count'),
+                    'hero_count': info.get('hero_count'),
+                    'collector_point': info.get('collector_point'),
+                    'collector_tier': info.get('collector_tier'),
+                    'reason': 'Lookup OK.',
+                }
+                return jsonify(simple)
 
-            print(f"  [api/lookup] OK {player_id}/{zone}", flush=True)
-            return jsonify({
-                'ok': True, 'status': 'ok',
-                'info': info, 'player_id': player_id, 'zone': zone,
-            })
+            last_err = 'not_found'
+            # try next device — sometimes one device session can't see role
+            print(f"  [api/lookup] try{attempt} no info yet, next device…", flush=True)
         except Exception as e:
             last_err = str(e)[:160]
             print(f"  [api/lookup] try{attempt} exception {e}", flush=True)
@@ -2277,8 +2327,14 @@ def api_lookup():
 
     reason = last_err
     if last_err == 'LOGIN_FAILED':
-        reason = 'LOGIN_FAILED — login.ml.youngjoygame.com ayaw tumanggap ng device token. Subukan ulit / check VPS network.'
-    return jsonify({'ok': False, 'error': last_err, 'reason': reason, 'player_id': player_id, 'zone': zone}), 200
+        reason = 'LOGIN_FAILED — device list / network. Check Lookup device ids on VPS.'
+    elif last_err == 'not_found':
+        reason = f'Walang player data para sa {player_id}/{zone} (lahat ng device tries ubos).'
+    return jsonify({
+        'ok': False, 'error': last_err if last_err != 'not_found' else 'not_found',
+        'reason': reason, 'player_id': player_id, 'zone': zone,
+    }), 200
+
 
 
 @app.route('/api/brute', methods=['POST'])
